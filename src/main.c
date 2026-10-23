@@ -500,13 +500,19 @@ void term_copy(void) {
         int tc = c1; c1 = c2; c2 = tc;
     }
 
-    char *buf = malloc(1024 * 1024);
+    const int copy_cap = 1024 * 1024;
+    char *buf = malloc(copy_cap);
     if (!buf) return;
     int idx = 0;
 
     for (int r = r1; r <= r2; r++) {
         int start_c = (r == r1) ? c1 : 0;
         int end_c = (r == r2) ? c2 : vt_state.cols - 1;
+
+        // Selection anchors can be stale (resize/zoom) or outside the grid
+        // (click in the margin/padding), so clamp them before indexing rows.
+        if (start_c < 0) start_c = 0;
+        if (end_c >= vt_state.cols) end_c = vt_state.cols - 1;
 
         Cell *row_cells = NULL;
         if (r < 0) {
@@ -524,7 +530,7 @@ void term_copy(void) {
         }
 
         if (row_cells) {
-            for (int c = start_c; c <= end_c && idx < 1024 * 1024 - 8; c++) {
+            for (int c = start_c; c <= end_c && idx < copy_cap - 8; c++) {
                 uint32_t code = row_cells[c].char_code;
                 if (!code) code = ' ';
                 // Encode as UTF-8 so selections keep non-ASCII characters
@@ -545,8 +551,13 @@ void term_copy(void) {
                 }
             }
         }
+        // The per-cell guard above bounds only the UTF-8 bytes; the row
+        // separator and the terminating NUL need the same protection or a
+        // huge selection writes past the buffer once it is nearly full.
+        if (idx >= copy_cap - 1) break;
         if (r != r2) buf[idx++] = '\n';
     }
+    if (idx >= copy_cap) idx = copy_cap - 1;
     buf[idx] = '\0';
     g_backend->set_clipboard(buf);
     free(buf);

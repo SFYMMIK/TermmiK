@@ -843,7 +843,11 @@ static FrameShadow *shadow_for(uint32_t *fb, int cols, int rows) {
     FrameShadow *slot = NULL;
     for (int i = 0; i < MAX_FRAME_SHADOWS; i++) {
         FrameShadow *sh = &g_shadows[i];
-        if (sh->fb == fb && sh->cells && sh->w == g_width && sh->h == g_height)
+        // The grid dimensions are part of the identity: a resize can change
+        // cols/rows without changing the framebuffer or the pixel size (e.g.
+        // an XTWINOPS request), and the shadow arrays are indexed with cols.
+        if (sh->fb == fb && sh->cells && sh->w == g_width && sh->h == g_height &&
+            sh->cols == cols && sh->rows == rows)
             return sh;
         if (!sh->fb && !slot) slot = sh;
     }

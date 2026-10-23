@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <emmintrin.h>
@@ -111,8 +112,12 @@ static void grid_free(void *map, size_t map_len, Cell *fallback) {
 static int cell_in_ring(VTState *state, const Cell *p) {
     if (!p || !state->grid_map) return 0;
     const char *c = (const char *)p;
+    // Both halves of the mirrored mapping alias the same rows. A visible
+    // window that straddles the ring end has rows in the second (alias)
+    // mapping, and those can be recorded in the scrollback — they are still
+    // ring memory and must never be handed to my_free().
     return c >= (const char *)state->grid_map &&
-           c < (const char *)state->grid_map + state->grid_bytes;
+           c < (const char *)state->grid_map + state->grid_map_len;
 }
 
 static void scrollback_release_entry(VTState *state, Cell *p) {
@@ -1169,12 +1174,12 @@ static void handle_csi(VTState *state, char c, int private_mode) {
                 my_free(p);
             }
         } else if (mode == 3) {
-            // Erase scrollback
+            // Erase scrollback. Entries usually point into the mirrored grid
+            // ring, so only the ones backed by private buffers may be freed;
+            // scrollback_release_entry() makes that distinction.
             for (int i = 0; i < MAX_SCROLLBACK; i++) {
-                if (state->scrollback[i].cells) {
-                    my_free(state->scrollback[i].cells);
-                    state->scrollback[i].cells = NULL;
-                }
+                scrollback_release_entry(state, state->scrollback[i].cells);
+                state->scrollback[i].cells = NULL;
             }
             state->scrollback_count = 0;
             state->scrollback_head = 0;
@@ -1780,9 +1785,21 @@ static void parse_kitty_image_command(VTState *state) {
     
     // Accumulate payload
     if (payload_len > 0) {
+        if ((long long)state->kitty_img.payload_len + payload_len > INT_MAX - 1024) {
+            // Runaway transfer would overflow the int counters — drop it.
+            state->kitty_img.payload_len = 0;
+            state->kitty_img.is_more = 0;
+            return;
+        }
         if (state->kitty_img.payload_len + payload_len >= state->kitty_img.payload_cap) {
             state->kitty_img.payload_cap = state->kitty_img.payload_len + payload_len + 1024;
-            state->kitty_img.payload_buf = my_realloc(state->kitty_img.payload_buf, state->kitty_img.payload_cap);
+            char *nb = my_realloc(state->kitty_img.payload_buf, state->kitty_img.payload_cap);
+            if (!nb) {
+                state->kitty_img.payload_len = 0;
+                state->kitty_img.is_more = 0;
+                return;
+            }
+            state->kitty_img.payload_buf = nb;
         }
         memcpy(state->kitty_img.payload_buf + state->kitty_img.payload_len, payload, payload_len);
         state->kitty_img.payload_len += payload_len;
@@ -1829,14 +1846,17 @@ static void parse_kitty_image_command(VTState *state) {
                         unsigned char *data = stbi_load(path, &x, &y, &n, 4);
                         if (data) {
                             w = x; h = y;
-                            pixels = my_malloc(w * h * 4);
-                            if (pixels) {
-                                for (int i = 0; i < w*h; i++) {
-                                    uint32_t r = data[i*4+0];
-                                    uint32_t g = data[i*4+1];
-                                    uint32_t b = data[i*4+2];
-                                    uint32_t a = data[i*4+3];
-                                    pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                            size_t npx = (w > 0 && h > 0) ? (size_t)w * (size_t)h : 0;
+                            if (npx > 0 && npx <= SIZE_MAX / 4) {
+                                pixels = my_malloc(npx * 4);
+                                if (pixels) {
+                                    for (size_t i = 0; i < npx; i++) {
+                                        uint32_t r = data[i*4+0];
+                                        uint32_t g = data[i*4+1];
+                                        uint32_t b = data[i*4+2];
+                                        uint32_t a = data[i*4+3];
+                                        pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                                    }
                                 }
                             }
                             stbi_image_free(data);
@@ -1867,29 +1887,38 @@ static void parse_kitty_image_command(VTState *state) {
                             unsigned char *data = stbi_load_from_memory(decoded, decoded_len, &x, &y, &n, 4);
                             if (data) {
                                 w = x; h = y;
-                                pixels = my_malloc(w * h * 4);
-                                if (pixels) {
-                                    for (int i=0; i<w*h; i++) {
-                                        uint32_t r = data[i*4+0];
-                                        uint32_t g = data[i*4+1];
-                                        uint32_t b = data[i*4+2];
-                                        uint32_t a = data[i*4+3];
-                                        pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                                size_t npx = (w > 0 && h > 0) ? (size_t)w * (size_t)h : 0;
+                                if (npx > 0 && npx <= SIZE_MAX / 4) {
+                                    pixels = my_malloc(npx * 4);
+                                    if (pixels) {
+                                        for (size_t i = 0; i < npx; i++) {
+                                            uint32_t r = data[i*4+0];
+                                            uint32_t g = data[i*4+1];
+                                            uint32_t b = data[i*4+2];
+                                            uint32_t a = data[i*4+3];
+                                            pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                                        }
                                     }
                                 }
                                 stbi_image_free(data);
                             }
                         } else if (state->kitty_img.format == 24 || state->kitty_img.format == 32) {
-                            // Raw RGB/RGBA pixels
+                            // Raw RGB/RGBA pixels: the declared dimensions must
+                            // be fully backed by the decoded payload before the
+                            // pixel buffer is allocated, and all arithmetic has
+                            // to stay in size_t (s/v are attacker-controlled).
                             int channels = (state->kitty_img.format == 32) ? 4 : 3;
                             if (state->kitty_img.s > 0 && state->kitty_img.v > 0) {
-                                w = state->kitty_img.s;
-                                h = state->kitty_img.v;
-                                pixels = my_malloc(w * h * 4);
-                                if (pixels) {
-                                    for (int i = 0; i < w*h; i++) {
-                                        int src = i * channels;
-                                        if (src + channels - 1 < decoded_len) {
+                                size_t npx = (size_t)state->kitty_img.s *
+                                             (size_t)state->kitty_img.v;
+                                if (npx <= SIZE_MAX / 4 &&
+                                    npx <= (size_t)decoded_len / (size_t)channels) {
+                                    w = state->kitty_img.s;
+                                    h = state->kitty_img.v;
+                                    pixels = my_malloc(npx * 4);
+                                    if (pixels) {
+                                        for (size_t i = 0; i < npx; i++) {
+                                            size_t src = i * (size_t)channels;
                                             uint32_t r = decoded[src+0];
                                             uint32_t g = decoded[src+1];
                                             uint32_t b = decoded[src+2];
@@ -1905,6 +1934,12 @@ static void parse_kitty_image_command(VTState *state) {
                 
                 if (pixels) {
                     img = my_malloc(sizeof(KittyImage));
+                    if (!img) {
+                        my_free(pixels);
+                        pixels = NULL;
+                    }
+                }
+                if (pixels) {
                     img->id = state->kitty_img.id;
                     if (img->id == 0) img->id = 1;
                     img->w = w;
@@ -1928,8 +1963,8 @@ static void parse_kitty_image_command(VTState *state) {
                 }
             }
             
-            if (img) {
-                KittyPlacement *p = my_malloc(sizeof(KittyPlacement));
+            KittyPlacement *p = img ? my_malloc(sizeof(KittyPlacement)) : NULL;
+            if (img && p) {
                 p->image_id = img->id;
                 p->id = state->kitty_img.placement_id ? state->kitty_img.placement_id : img->id;
                 p->cell_x = state->cursor_x;
