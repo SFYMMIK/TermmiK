@@ -16,6 +16,18 @@ During installation, the helper should prompt you to select your preferred build
 - termmik-wayland-git (Strictly only Wayland support)
 - termmik-x11-git (Strictly only X11 support)
 
+The PKGBUILD compiles all three variants by default (each one needs its own
+`-D` flags, so they cannot share objects). If you only ever install one of
+them, say so and the other two are skipped:
+
+```bash
+_variants="wayland" yay -S termmik-git
+# or, building by hand:
+_variants="x11" makepkg -si
+```
+Valid values are `full`, `x11` and `wayland`; combine them with spaces when you
+want more than one, e.g. `_variants="full x11"`.
+
 ## Building from Source
 
 If you are not on Arch Linux or prefer to compile manually, follow the steps below.

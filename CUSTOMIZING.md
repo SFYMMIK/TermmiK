@@ -25,7 +25,33 @@ color8=#767676
 cursor_color=#00FF00
 ```
 
-Fonts are rasterized in-process (`stb_truetype`) — no fontconfig or FreeType. Family names are matched by a tiny built-in finder that scans the standard font directories, so `monospace`, `DejaVu Sans Mono`, `JetBrains Mono` or a full path all work. Box drawing, block elements and DEC line art are **synthesized procedurally** to fill the whole cell, so TUI frames connect perfectly with any font.
+Fonts are rasterized in-process (`stb_truetype`) — no fontconfig or FreeType. Family names are matched by a tiny built-in finder that scans the standard font directories, so `monospace`, `DejaVu Sans Mono`, `JetBrains Mono` or a full path all work; patched fonts answer to both of their family names (`JetBrainsMono Nerd Font` and `JetBrainsMono NF`). Bold and italic use the **real faces** of that family when installed (falling back to double-strike/shear otherwise), and box drawing is taken from the font when it ships the whole block, so it matches the text weight and is antialiased.
+
+```ini
+# Optional: point bold/italic at specific faces. Leave them out and TermmiK
+# picks the Bold / Italic faces of the font above.
+#bold_font=JetBrainsMono Nerd Font:style=Bold
+#italic_font=JetBrainsMono Nerd Font:style=Italic
+
+# auto (default) | procedural (always synthesize) | font (always prefer the font)
+line_art=auto
+```
+
+## 1b. Ligatures and font features
+
+```ini
+# On by default: the font's own substitutions (-> ⇒, != ≠, ...)
+ligatures=1
+
+# Extra OpenType tags: +enable / -disable. Stylistic sets, slashed zero, ...
+font_features=+zero +ss01 -dlig
+```
+
+Shaping happens in-process (the terminal parses the font's GSUB table itself),
+so it costs nothing when unused: rows are shaped, cached by content, and only
+re-shaped when their text changes. Bold and italic cells keep their own faces
+and stay one glyph per cell, and `ligatures=0` gives strict one-character
+per-cell rendering (handy when aligning columns).
 
 ## 2. The cursor: block, bar, blink
 
@@ -43,7 +69,37 @@ cursor_stop_blinking_after=15
 cursor_text_color=#101014
 ```
 
-Apps can restyle the cursor at runtime too — vim's insert-mode bar, tmux shapes, all via `DECSCUSR`.
+Apps can restyle the cursor at runtime too — vim's insert-mode bar, tmux shapes, all via `DECSCUSR`. An unfocused window shows the block cursor as an outline (in `cursor_color`), so a terminal sitting in the background does not glow as a solid rectangle.
+
+## 2a. Keyboard and mouse
+
+Nothing to configure, but these are the built-in bindings:
+
+```text
+Ctrl+Shift+C / V        copy / paste (clipboard)
+Middle click            paste the PRIMARY selection (what you last selected)
+Ctrl+click              open a link (OSC 8 or a URL in the text)
+Ctrl+Shift+= / - / 0    font size up / down / reset   (Ctrl+wheel works too)
+Shift+wheel             scroll history, even while a full-screen app owns the wheel
+Shift+PageUp / PageDown page through scrollback
+Ctrl+Shift+Home / End   jump to the oldest / newest line
+Ctrl+Shift+Up / Down    jump to the previous / next shell prompt (OSC 133)
+```
+
+`copy_on_select=0` turns off copy-on-selection (see
+[CONFIG.md](./CONFIG.md)); selections then only reach the clipboard through
+`Ctrl+Shift+C`.
+
+## 2b. Links
+
+`Ctrl+click` opens links. `OSC 8` hyperlinks (emitted by `ls --hyperlink`, gcc,
+cargo, tmux...) are always underlined and come with their own URI; next to
+those, TermmiK detects URLs in ordinary text — `https://`, `http://`,
+`ftp(s)://`, `file://`, `mailto:` and bare `www.` hosts — and underlines them
+while you hold `Ctrl` over them. Trailing punctuation is trimmed, and a link
+that wraps across lines still opens whole. No configuration needed; `xdg-open`
+decides which browser is used. `Ctrl+click` on text that is not a link selects
+it like a normal click.
 
 ## 3. Glass: transparency & image backgrounds
 

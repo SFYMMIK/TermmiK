@@ -43,7 +43,7 @@ override LDFLAGS += -flto=auto -Wl,--gc-sections $(EXTRA_LDFLAGS)
 LDLIBS = -lm -lpthread
 STRIP ?= strip
 
-SRCS = src/main.c src/pty.c src/vt_parser.c src/render.c src/alloc.c src/config.c src/font_list.c
+SRCS = src/main.c src/pty.c src/vt_parser.c src/render.c src/alloc.c src/config.c src/font_list.c src/url.c src/shape.c
 
 ifndef DISABLE_X11
     override CFLAGS += -D_HAS_X11
@@ -54,7 +54,8 @@ endif
 ifndef DISABLE_WAYLAND
     override CFLAGS += -D_HAS_WAYLAND
     LDLIBS += -lwayland-client -lxkbcommon
-    SRCS += src/wayland_backend.c src/xcursor.c src/xdg-shell-protocol.c src/xdg-decoration-protocol.c
+    SRCS += src/wayland_backend.c src/xcursor.c src/xdg-shell-protocol.c src/xdg-decoration-protocol.c \
+            src/primary-selection-protocol.c src/text-input-protocol.c
 endif
 
 # GPU (EGL/GLES2) renderer — falls back to the CPU renderer at runtime if the

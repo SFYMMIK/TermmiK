@@ -9,3 +9,9 @@ TermmiK
 *.swp
 *~
 .DS_Store
+
+# Tool local state (Crush session database and logs)
+.crush/
+
+# Local agent instructions
+AGENTS.md

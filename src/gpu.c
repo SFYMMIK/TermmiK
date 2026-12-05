@@ -307,6 +307,10 @@ static void reset_glyph_atlas(void) {
 }
 
 // Upload a glyph into the atlas on first use; sets UVs on the Glyph.
+// Set when the atlas had to be rebuilt during a frame: the batch being built
+// references stale UVs, so the frame is dropped and redrawn from scratch.
+static int atlas_restart = 0;
+
 static int atlas_put(Glyph *g) {
     if (!g || !g->bitmap || g->w <= 0 || g->h <= 0) return 0;
     if (g->in_atlas) return 1;
@@ -318,7 +322,20 @@ static int atlas_put(Glyph *g) {
         atlas_y += atlas_row_h + 1;
         atlas_row_h = 0;
     }
-    if (atlas_y + h + 1 > ATLAS_H) return 0; // atlas full — drop the glyph
+    if (atlas_y + h + 1 > ATLAS_H) {
+        // Atlas full: rebuild it once per frame and let the caller redraw
+        // cleanly instead of silently dropping glyphs from the screen.
+        if (!atlas_restart) {
+            atlas_restart = 1;
+            reset_glyph_atlas();
+            render_reset_atlas_flags();
+            atlas_x = 4;
+            atlas_y = 0;
+            atlas_row_h = 2;
+            return atlas_put(g);
+        }
+        return 0;
+    }
 
     unsigned char *tmp = malloc((size_t)w * h);
     if (!tmp) return 0;
@@ -524,6 +541,35 @@ static void build_cells(VTState *state) {
             }
         }
 
+        // Ligatures / font features: same layout pass as the CPU renderer,
+        // cached by row content so a still screen costs one hash per row.
+        static ShapedCell shaped[1024];
+        static uint32_t shaped_gid[1024];
+        static int16_t shaped_span[1024];
+        int shaping = 0;
+        {
+            const Cell *row_cells = scroll_line;
+            if (!row_cells && logical_y >= 0 && logical_y < state->rows)
+                row_cells = &state->cells[logical_y * state->cols];
+            int touched = (cursor_shown_now && logical_y == state->cursor_y) || g_select_active;
+            if (row_cells && !touched && render_shaping_active()) {
+                int n = render_shape_row(row_cells, state->cols, 0, state->cols, shaped, 1024);
+                if (n > 0) {
+                    int width = state->cols < 1024 ? state->cols : 1024;
+                    for (int i = 0; i < width; i++) { shaped_span[i] = 0; shaped_gid[i] = 0; }
+                    for (int k = 0; k < n; k++) {
+                        int start = shaped[k].start;
+                        int span = shaped[k].span;
+                        if (start < 0 || start >= width) continue;
+                        shaped_gid[start] = shaped[k].glyph;
+                        shaped_span[start] = (int16_t)span;
+                        for (int t = 1; t < span && start + t < width; t++) shaped_span[start + t] = -1;
+                    }
+                    shaping = 1;
+                }
+            }
+        }
+
         for (int x = 0; x < state->cols; x++) {
             Cell c;
             if (scroll_line) {
@@ -561,7 +607,9 @@ static void build_cells(VTState *state) {
             }
 
             int is_cursor = (cursor_shown_now && logical_y == state->cursor_y && x == state->cursor_x);
-            if (is_cursor && g_config.cursor_shape == 0) {
+            // Same rule as the CPU renderer: unfocused means an outline.
+            int hollow_cursor = is_cursor && g_config.cursor_shape == 0 && !g_window_focused;
+            if (is_cursor && g_config.cursor_shape == 0 && !hollow_cursor) {
                 bg = g_config.cursor_color;
                 fg = g_config.cursor_text_color_set ? g_config.cursor_text_color : c.bg_color;
             }
@@ -578,7 +626,20 @@ static void build_cells(VTState *state) {
             }
 
             if (!(cattrs & CELL_TRAIL) && c.char_code != ' ') {
-                Glyph *b = render_lookup_glyph(c.char_code, (cattrs & CELL_WIDE) ? 1 : 0);
+                int style = 0;
+                if (cattrs & CELL_BOLD) style |= GLYPH_BOLD;
+                if (cattrs & CELL_ITALIC) style |= GLYPH_ITALIC;
+                int shaped_here = 0;
+                if (shaping) {
+                    if (shaped_span[x] < 0) continue;   // covered by a ligature
+                    if (shaped_span[x] > 0) {
+                        shaped_here = shaped_span[x];
+                        cell_w = shaped_here * g_cell_width;
+                        style = 0;
+                    }
+                }
+                Glyph *b = shaped_here ? render_glyph_index(shaped_gid[x])
+                                       : render_lookup_glyph(c.char_code, (cattrs & CELL_WIDE) ? 1 : 0, style);
                 if (b && atlas_put(b)) {
                     int gw = b->w, gh = b->h;
                     float gx = start_x + b->xoff;
@@ -600,9 +661,14 @@ static void build_cells(VTState *state) {
                         float fgc = ((fg >> 8) & 0xFF) / 255.0f;
                         float fb = (fg & 0xFF) / 255.0f;
                         float a = (cattrs & CELL_DIM) ? (2.0f / 3.0f) : 1.0f;
-                        int passes = (cattrs & CELL_BOLD) ? 2 : 1;
+                        // A real face already carries the style; synthesize
+                        // only the bits it does not cover.
+                        int real_bold = (style & GLYPH_BOLD) && (b->style_ok & GLYPH_BOLD);
+                        int real_italic = (style & GLYPH_ITALIC) && (b->style_ok & GLYPH_ITALIC);
+                        int passes = ((cattrs & CELL_BOLD) && !real_bold) ? 2 : 1;
                         for (int pass = 0; pass < passes; pass++) {
-                            if (cattrs & CELL_ITALIC) {
+                            if ((cattrs & CELL_ITALIC) && !real_italic &&
+                                !render_is_procedural(c.char_code)) {
                                 float st = (float)((g_baseline - b->yoff) / 3);
                                 float sb = (float)((g_baseline - (b->yoff + gh - 1)) / 3);
                                 push_rect_shear(gx + pass, gy, (float)gw, (float)gh,
@@ -642,7 +708,18 @@ static void build_cells(VTState *state) {
                 float cr = ((g_config.cursor_color >> 16) & 0xFF) / 255.0f;
                 float cg = ((g_config.cursor_color >> 8) & 0xFF) / 255.0f;
                 float cb = (g_config.cursor_color & 0xFF) / 255.0f;
-                if (g_config.cursor_shape == 1) {
+                if (hollow_cursor) {
+                    float t = (float)((g_cell_height + 8) / 12);
+                    if (t > 2.0f) t = 2.0f;
+                    if (t < 1.0f) t = 1.0f;
+                    push_rect(start_x, start_y, (float)cell_w, t, 0, 0, 0, 0, cr, cg, cb, 1.0f);
+                    push_rect(start_x, start_y + g_cell_height - t, (float)cell_w, t,
+                              0, 0, 0, 0, cr, cg, cb, 1.0f);
+                    push_rect(start_x, start_y, t, (float)g_cell_height,
+                              0, 0, 0, 0, cr, cg, cb, 1.0f);
+                    push_rect(start_x + cell_w - t, start_y, t, (float)g_cell_height,
+                              0, 0, 0, 0, cr, cg, cb, 1.0f);
+                } else if (g_config.cursor_shape == 1) {
                     push_rect(start_x, start_y + g_cell_height - 2, (float)cell_w, 2,
                               0, 0, 0, 0, cr, cg, cb, 1.0f);
                 } else if (g_config.cursor_shape == 2) {
@@ -660,6 +737,17 @@ static void build_cells(VTState *state) {
 // ---------------------------------------------------------------------------
 // Frame
 // ---------------------------------------------------------------------------
+
+// Frees the GL textures of every kitty image, before the parser drops the
+// pixel data (the CPU copy is gone once uploaded).
+void gpu_forget_images(VTState *state) {
+    if (!gpu_ready) return;
+    for (KittyImage *im = state->kitty_images; im; im = im->next) {
+        if (im->gl_ok && im->gl_tex) glDeleteTextures(1, &im->gl_tex);
+        im->gl_ok = 0;
+        im->gl_tex = 0;
+    }
+}
 
 void gpu_draw(VTState *state) {
     if (!gpu_ready) return;
@@ -684,8 +772,17 @@ void gpu_draw(VTState *state) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
+    atlas_restart = 0;
     draw_images(state, 0, -1);
     build_cells(state);
+    if (atlas_restart) {
+        // The atlas was rebuilt while this frame was being batched, so the
+        // queued quads point at the old texture. Drop the frame.
+        glDisable(GL_BLEND);
+        glClear(GL_COLOR_BUFFER_BIT);
+        term_request_render();
+        return;
+    }
     draw_images(state, 0, 1);
 
     // Visual bell flash: foreground color fading out (max ~38% overlay)
@@ -829,6 +926,15 @@ int gpu_init(void) {
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
     // The EGL swapchain replaces the SHM one — let the backend release it.
+    // Prove that presenting works before the backend frees the CPU swapchain.
+    glViewport(0, 0, g_width, g_height);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!eglSwapBuffers(egl_dpy, egl_surf)) {
+        my_print("GPU present failed, keeping the CPU renderer\n");
+        return -1;
+    }
+
     if (g_backend->gl_begin) g_backend->gl_begin();
 
     gpu_ready = 1;

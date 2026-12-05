@@ -37,7 +37,7 @@ static void copy_env_pair(char *dst, const char *src, size_t dst_size) {
     dst[i] = '\0';
 }
 
-int pty_spawn(int *master_fd, pid_t *pid, int rows, int cols) {
+int pty_spawn(int *master_fd, pid_t *pid, int rows, int cols, char *const *exec_argv) {
     int mfd = posix_openpt(O_RDWR | O_NOCTTY);
     if (mfd < 0) return -1;
 
@@ -108,6 +108,12 @@ int pty_spawn(int *master_fd, pid_t *pid, int rows, int cols) {
                 *eq = '\0';
                 setenv(pair, eq + 1, 1);
             }
+        }
+
+        // An explicit command from the command line (-e) wins over everything.
+        if (exec_argv && exec_argv[0]) {
+            execvp(exec_argv[0], exec_argv);
+            exit(1);
         }
 
         // Spawn the configured shell command if set, else $SHELL

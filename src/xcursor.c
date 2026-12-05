@@ -17,12 +17,8 @@
  */
 
 /*
- * Minimal Xcursor theme reader — replaces libwayland-cursor.
- *
- * A Wayland client owns its pointer image, so TermmiK only needed a way to
- * turn the user's cursor theme into one. The Xcursor file format is a small
- * container of ARGB images (plus comments); this reads it directly and picks
- * the image closest to the requested size. No external library.
+ * Minimal Xcursor theme reader (replaces libwayland-cursor): picks the image
+ * closest to the requested size from the theme's ARGB files. No library.
  */
 
 #include "xcursor.h"

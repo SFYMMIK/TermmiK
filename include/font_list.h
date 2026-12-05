@@ -26,6 +26,10 @@ typedef struct {
     char path[512];   // font file
     int  face;        // face index inside the file (font collections)
     char family[96];  // family name from the font's name table
+    // The other family name the face advertises (nameID 1 vs 16). Patched
+    // fonts carry both, e.g. "JetBrainsMono NF" and "JetBrainsMono Nerd
+    // Font"; matching either one has to find the face.
+    char alias[96];
     char style[64];   // e.g. "Regular", "Bold Italic"
     int  monospace;
     int  outlines;    // has TrueType/CFF outlines (stb_truetype can render it)

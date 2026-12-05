@@ -24,6 +24,7 @@
 
 #define MAX_SCROLLBACK 10000
 #define MAX_HYPERLINKS 256 // OSC 8 URIs kept per session
+#define MAX_PROMPT_MARKS 256 // OSC 133 prompt starts remembered for jumps
 
 // Cell attribute bits (SGR) — rendered by render.c
 #define CELL_BOLD      (1u << 0)
@@ -159,6 +160,11 @@ typedef struct {
     char *osc_buf;
     int osc_len;
     int osc_cap;
+
+    // Absolute line numbers of OSC 133 prompt starts (ring).
+    long long prompt_marks[MAX_PROMPT_MARKS];
+    int prompt_mark_head;
+    int prompt_mark_count;
     
     // SGR text attributes
     int bold;
@@ -174,8 +180,15 @@ typedef struct {
     uint32_t current_bg;
     int current_fg_idx;
 
+    // OSC 7 working directory and OSC 133 prompt marks. `lines_pushed` counts
+    // rows ever pushed into scrollback, which turns a screen row into an
+    // absolute line number the prompt jumps can target.
+    char cwd[512];
+    int title_from_app;   // OSC 0/2 already named the window
+    long long lines_pushed;
+
     // OSC 8 hyperlinks. Cells store index+1; strings are owned here and live
-    // until reset (like kitty, links are not reference counted per cell).
+    // until reset (links are not reference counted per cell).
     char *hyperlink[MAX_HYPERLINKS];
     int num_hyperlinks;
     int current_link; // active link index+1 while printing (0 = none)
@@ -188,6 +201,12 @@ typedef struct {
     int params_overflow; // more than 32 params seen — extra digits dropped
     int csi_private;  // tracks '?' prefix (1) or '>','<','=','other intermediates' (2)
     int csi_inter;    // intermediate byte of the current CSI (e.g. '!', '$', ' ', '>')
+
+    // Extended keyboard protocol: the encoding flags the application asked for,
+    // plus the stack CSI > u / CSI < u push and pop from.
+    int key_flags;
+    int key_stack[16];
+    int key_stack_len;
 
     // Last printed cell — used by REP (CSI b)
     Cell last_cell;

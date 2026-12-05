@@ -649,6 +649,7 @@ static void scroll_region_up(VTState *state, int n) {
             state->scrollback[state->scrollback_head].cols = state->cols;
             state->scrollback_head = (state->scrollback_head + 1) % max_sb;
             if (state->scrollback_count < max_sb) state->scrollback_count++;
+            state->lines_pushed++;
         }
     }
 
@@ -1551,7 +1552,7 @@ static void handle_csi(VTState *state, char c, int private_mode) {
         }
     } else if (c == 'u') {
         // RCP — Restore Cursor Position (ANSI)
-        // Note: private_mode != 0 means this is CSI > u / CSI ? u (kitty keyboard
+        // Note: private_mode != 0 means this is CSI > u / CSI ? u (keyboard
         // protocol push/pop/query) — must NOT touch the cursor.
         if (private_mode == 0) {
             state->cursor_x = state->saved_cursor_x;
@@ -1566,11 +1567,37 @@ static void handle_csi(VTState *state, char c, int private_mode) {
             if (state->cursor_x >= state->cols) state->cursor_x = state->cols - 1;
             if (state->cursor_y >= state->rows) state->cursor_y = state->rows - 1;
         } else if (private_mode == 1 && state->pty_fd != -1) {
-            // Kitty keyboard protocol query (CSI ? u): report zero flags —
-            // "queried, no kitty keyboard features active".
+            // Extended keyboard protocol query (CSI ? u): report the flags the
+            // application currently has active.
             extern ssize_t pty_write(int fd, const char *buf, size_t count);
-            const char *resp = "\033[?0u";
-            pty_write(state->pty_fd, resp, 5);
+            extern int config_keyboard_protocol(void);
+            int flags = config_keyboard_protocol() ? state->key_flags : 0;
+            char resp[32];
+            int n = snprintf(resp, sizeof(resp), "\033[?%du", flags);
+            if (n > 0) pty_write(state->pty_fd, resp, (size_t)n);
+        } else if (private_mode == 2) {
+            extern int config_keyboard_protocol(void);
+            if (!config_keyboard_protocol()) { state->key_flags = 0; state->key_stack_len = 0; }
+            // CSI > flags u   push the current flags and set new ones
+            // CSI < number u  pop that many (default 1)
+            // CSI = flags ; mode u   set (1), or (2), and-not (3)
+            int value = state->num_params > 0 ? state->params[0] : 0;
+            if (state->csi_inter == '>') {
+                if (state->key_stack_len < (int)(sizeof(state->key_stack) / sizeof(state->key_stack[0]))) {
+                    state->key_stack[state->key_stack_len++] = state->key_flags;
+                }
+                state->key_flags = value;
+            } else if (state->csi_inter == '<') {
+                int count = value > 0 ? value : 1;
+                while (count-- > 0 && state->key_stack_len > 0) {
+                    state->key_flags = state->key_stack[--state->key_stack_len];
+                }
+            } else if (state->csi_inter == '=') {
+                int mode = state->num_params > 1 ? state->params[1] : 1;
+                if (mode == 1) state->key_flags = value;
+                else if (mode == 2) state->key_flags |= value;
+                else if (mode == 3) state->key_flags &= ~value;
+            }
         }
     } else if (c == 'c') {
         // DA — Device Attributes
@@ -2014,6 +2041,12 @@ static void parse_kitty_image_command(VTState *state) {
                 state->kitty_placements = p->next;
                 my_free(p);
             }
+#ifdef _HAS_GPU
+            // Release the GL textures before the pixel data goes away; the GPU
+            // renderer only keeps a texture per image.
+            extern void gpu_forget_images(VTState *state);
+            gpu_forget_images(state);
+#endif
             while (state->kitty_images) {
                 KittyImage *img = state->kitty_images;
                 state->kitty_images = img->next;
@@ -2144,7 +2177,38 @@ static void handle_osc(VTState *state) {
             // Window title (OSC 0 = icon+title, 1 = icon, 2 = title)
             if (arg) {
                 extern void term_set_title(const char *title);
+                state->title_from_app = 1;
                 term_set_title(arg);
+            }
+            break;
+        }
+        case 7: {
+            // OSC 7 — working directory: 7;file://host/path or 7;/path.
+            if (!arg || !*arg) break;
+            const char *path = arg;
+            if (strncmp(path, "file://", 7) == 0) {
+                path += 7;
+                const char *slash = strchr(path, '/'); // skip the host part
+                if (slash) path = slash;
+            }
+            snprintf(state->cwd, sizeof(state->cwd), "%s", path);
+            if (!state->title_from_app) {
+                const char *base = strrchr(path, '/');
+                base = (base && base[1]) ? base + 1 : path;
+                extern void term_set_title(const char *title);
+                term_set_title(base);
+            }
+            break;
+        }
+        case 133: {
+            // OSC 133 — shell integration. 'A' marks the start of a prompt;
+            // remembering those lines is what the prompt jumps use.
+            if (!arg || !*arg) break;
+            if (arg[0] == 'A') {
+                long long line = state->lines_pushed + state->cursor_y;
+                state->prompt_marks[state->prompt_mark_head] = line;
+                state->prompt_mark_head = (state->prompt_mark_head + 1) % MAX_PROMPT_MARKS;
+                if (state->prompt_mark_count < MAX_PROMPT_MARKS) state->prompt_mark_count++;
             }
             break;
         }
@@ -2441,6 +2505,12 @@ void vt_process(VTState *state, const char *buf, int len) {
                     state->kitty_placements = p->next;
                     my_free(p);
                 }
+#ifdef _HAS_GPU
+                {
+                    extern void gpu_forget_images(VTState *state);
+                    gpu_forget_images(state);
+                }
+#endif
                 while (state->kitty_images) {
                     KittyImage *img = state->kitty_images;
                     state->kitty_images = img->next;

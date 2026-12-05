@@ -31,11 +31,15 @@
 #include "render.h"
 #include "config.h"
 #include "backend.h"
+#include "url.h"
 #include "gpu.h"
 
 int g_width = 80 * 9;
 int g_height = 24 * 18;
 uint32_t *g_framebuffer = NULL;
+// Focus state of the window, driven by the backend. Starts focused so the
+// first frame after startup draws a solid cursor.
+int g_window_focused = 1;
 
 #define CURSOR_BLINK_INTERVAL_MS 300 // fixed blink cadence
 
@@ -138,6 +142,13 @@ void term_paste(const char *text, int len) {
 
 // Send a focus event to the application if it requested focus reporting (?1004)
 void term_focus(int focused) {
+    int now_focused = focused ? 1 : 0;
+    if (now_focused != g_window_focused) {
+        // The cells are unchanged, so the damage tracker cannot see this.
+        g_window_focused = now_focused;
+        render_forget_all_buffers();
+        needs_render = 1;
+    }
     if (vt_state.focus_reporting) {
         pty_write(g_pty_fd, focused ? "\033[I" : "\033[O", 3);
     }
@@ -150,6 +161,67 @@ void term_set_title(const char *title) {
 
 void term_set_clipboard(const char *text) {
     if (g_backend && g_backend->set_clipboard) g_backend->set_clipboard(text);
+}
+
+// The parser keeps its externs local, so the two switches below are exported.
+int term_keyboard_flags(void) {
+    return g_config.keyboard_protocol ? vt_state.key_flags : 0;
+}
+
+int config_keyboard_protocol(void) {
+    return g_config.keyboard_protocol;
+}
+
+// Extended keyboard protocol: fills `out` with `CSI codepoint;mods u` and
+// returns its length, or 0 to let the caller use the legacy encoding. Only
+// flags 1 (disambiguate), 2 (event types), 4 (alternate keys), 8 (all keys) and
+// 16 (associated text) are honoured. `keysym` is an X11/xkbcommon keysym.
+int term_encode_key(uint32_t keysym, int mods, int event, char *out) {
+    int flags = vt_state.key_flags;
+    if (!flags || !g_config.keyboard_protocol) return 0;
+
+    uint32_t cp = 0;
+    switch (keysym) {
+        case 0xFF1B: cp = 27; break;       // Escape
+        case 0xFF09: cp = 9; break;        // Tab
+        case 0xFF0D: cp = 13; break;       // Return
+        case 0xFF8D: cp = 13; break;       // KP_Enter
+        case 0xFF08: cp = 127; break;      // BackSpace
+        default:
+            if (keysym >= 0x20 && keysym < 0x7F) cp = keysym;
+            break;
+    }
+    if (!cp) return 0;
+
+    int shift = mods & 1;
+    int alt = (mods & 2) != 0;
+    int ctrl = (mods & 4) != 0;
+
+    int disambiguate = (flags & 1) && (cp == 27 || cp == 9 || cp == 13 || cp == 127 || ctrl);
+    if (!disambiguate && !(flags & 8)) return 0;
+
+    // Alternate keys (flag 4) report the shifted character next to the base
+    // codepoint; associated text (flag 16) appends what the key would type.
+    uint32_t shifted_cp = cp;
+    if (cp >= 'a' && cp <= 'z') shifted_cp = cp - 32;
+    // The protocol wants the key's base codepoint, not the shifted character.
+    if (cp >= 'A' && cp <= 'Z') cp += 32;
+    if (shifted_cp >= 'A' && shifted_cp <= 'Z' && !shift) shifted_cp = cp;
+
+    int m = 1 + shift + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
+    char alt_keys[16] = "";
+    if ((flags & 4) && shifted_cp != cp) snprintf(alt_keys, sizeof(alt_keys), ":%u", shifted_cp);
+
+    char event_part[16] = "";
+    if (flags & 2) snprintf(event_part, sizeof(event_part), ":%d", event);
+
+    char text_part[16] = "";
+    if ((flags & 16) && shifted_cp >= 32 && shifted_cp < 0x7F)
+        snprintf(text_part, sizeof(text_part), ";%u", shifted_cp);
+
+    int n = snprintf(out, 32, "\033[%u%s;%d%s%su", cp, alt_keys, m, event_part, text_part);
+    return n > 0 ? n : 0;
 }
 
 // mods bitfield: bit0 = shift, bit1 = alt, bit2 = ctrl
@@ -356,8 +428,40 @@ void term_mouse_down(int x, int y) {
 }
 
 // ---------------------------------------------------------------------------
-// OSC 8 hyperlinks: Ctrl+click opens the URI with xdg-open
+// Links: OSC 8 hyperlinks and plain-text URLs, both opened with Ctrl+click
 // ---------------------------------------------------------------------------
+
+// URL under the pointer while Ctrl is held (logical row, negative in
+// scrollback); the renderers underline it.
+int g_hover_link_row = -1;
+int g_hover_link_c1 = -1;
+int g_hover_link_c2 = -1;
+
+#define URL_MAX_ROWS 8   // a wrapped URL may span this many rows
+#define URL_MAX_LEN 512
+
+// Collect the logical (unwrapped) line containing `row` and look for a URL
+// under `col`. The scan itself lives in url.c so it can be tested standalone.
+static int url_at(int row, int col, char *out, size_t cap, int *c1, int *c2)
+{
+    if (col < 0 || col >= vt_state.cols) return 0;
+    int cols = vt_state.cols;
+    int top = row;
+    for (int guard = 0; guard < URL_MAX_ROWS; guard++) {
+        Cell *prev = logical_row_cells(top - 1);
+        if (!prev || !prev[cols - 1].wrapped) break;
+        top--;
+    }
+    const Cell *rows[URL_MAX_ROWS];
+    int n = 0;
+    for (int r = top; r < top + URL_MAX_ROWS; r++) {
+        Cell *cells = logical_row_cells(r);
+        if (!cells) break;
+        rows[n++] = cells;
+        if (!cells[cols - 1].wrapped) break;
+    }
+    return url_at_cells(rows, n, cols, row - top, col, out, cap, c1, c2);
+}
 
 static void open_url(const char *uri) {
     pid_t pid = fork();
@@ -374,17 +478,53 @@ static void open_url(const char *uri) {
     if (pid > 0) waitpid(pid, NULL, 0);
 }
 
+// Ctrl+click: an OSC 8 hyperlink wins, otherwise a plain-text URL is opened.
+// Anywhere else the click behaves like a normal one, so Ctrl+click still
+// starts a selection (and applications that grab the mouse still get it).
 void term_open_link(int x, int y) {
-    if (vt_state.mouse_tracking_mode > 0) return;
+    if (vt_state.mouse_tracking_mode > 0) { term_mouse_down(x, y); return; }
     int col = (x - g_config.padding_left) / g_cell_width;
     int row = (y - g_config.padding_top) / g_cell_height;
-    if (col < 0 || col >= vt_state.cols || row < 0 || row >= vt_state.rows) return;
-    Cell *cells = logical_row_cells(row - vt_state.scroll_offset);
-    if (!cells) return;
-    int idx = (int)cells[col].link - 1;
-    if (idx < 0 || idx >= vt_state.num_hyperlinks) return;
-    const char *uri = vt_state.hyperlink[idx];
-    if (uri && *uri) open_url(uri);
+    if (col >= 0 && col < vt_state.cols && row >= 0 && row < vt_state.rows) {
+        int logical = row - vt_state.scroll_offset;
+        Cell *cells = logical_row_cells(logical);
+        int idx = cells ? (int)cells[col].link - 1 : -1;
+        if (idx >= 0 && idx < vt_state.num_hyperlinks) {
+            const char *uri = vt_state.hyperlink[idx];
+            if (uri && *uri) { open_url(uri); return; }
+        }
+        char url[URL_MAX_LEN];
+        int c1 = 0, c2 = 0;
+        if (url_at(logical, col, url, sizeof(url), &c1, &c2)) { open_url(url); return; }
+    }
+    term_mouse_down(x, y);
+}
+
+// Ctrl+hover: underline the URL under the pointer so a click is obvious.
+void term_hover(int x, int y, int mods) {
+    int row = -1, c1 = -1, c2 = -1;
+    if ((mods & 4) && x >= 0 && y >= 0 && vt_state.mouse_tracking_mode == 0 &&
+        !g_select_dragging) {
+        int col = (x - g_config.padding_left) / g_cell_width;
+        int line = (y - g_config.padding_top) / g_cell_height;
+        if (col >= 0 && col < vt_state.cols && line >= 0 && line < vt_state.rows) {
+            char url[URL_MAX_LEN];
+            int a = 0, b = 0;
+            if (url_at(line - vt_state.scroll_offset, col, url, sizeof(url), &a, &b)) {
+                row = line - vt_state.scroll_offset;
+                c1 = a;
+                c2 = b;
+            }
+        }
+    }
+    if (row != g_hover_link_row || c1 != g_hover_link_c1 || c2 != g_hover_link_c2) {
+        g_hover_link_row = row;
+        g_hover_link_c1 = c1;
+        g_hover_link_c2 = c2;
+        // The cells are unchanged, so the damage tracker cannot see this.
+        render_forget_all_buffers();
+        needs_render = 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +703,16 @@ void term_copy(void) {
     free(buf);
 }
 
+// Move the local scrollback view. Never forwarded to the application.
+static void scroll_local(int offset) {
+    vt_state.scroll_offset += offset;
+    if (vt_state.scroll_offset < 0) vt_state.scroll_offset = 0;
+    if (vt_state.scroll_offset > vt_state.scrollback_count) {
+        vt_state.scroll_offset = vt_state.scrollback_count;
+    }
+    needs_render = 1;
+}
+
 void term_scroll(int offset) {
     if (vt_state.mouse_tracking_mode > 0) {
         int button = (offset > 0) ? 64 : 65; // 64 = up, 65 = down
@@ -583,17 +733,138 @@ void term_scroll(int offset) {
         return;
     }
 
-    vt_state.scroll_offset += offset;
-    if (vt_state.scroll_offset < 0) vt_state.scroll_offset = 0;
-    if (vt_state.scroll_offset > vt_state.scrollback_count) {
-        vt_state.scroll_offset = vt_state.scrollback_count;
+    scroll_local(offset);
+}
+
+// Shift+wheel and the scrollback keys must reach the history even while a
+// full-screen program owns the mouse or the wheel.
+void term_scroll_forced(int offset) {
+    if (vt_state.alt_screen_active) return; // no history there
+    scroll_local(offset);
+}
+
+void term_scroll_page(int pages) {
+    int rows = vt_state.rows > 1 ? vt_state.rows - 1 : 1;
+    term_scroll_forced(pages * rows);
+}
+
+void term_scroll_top(void) {
+    if (vt_state.alt_screen_active) return;
+    scroll_local(vt_state.scrollback_count);
+}
+
+void term_scroll_bottom(void) {
+    if (vt_state.alt_screen_active) return;
+    scroll_local(-vt_state.scrollback_count);
+}
+
+// Jump to the previous (-1) or next (+1) OSC 133 prompt mark.
+void term_prompt_jump(int dir) {
+    if (vt_state.alt_screen_active || vt_state.prompt_mark_count == 0) return;
+
+    long long top = vt_state.lines_pushed - vt_state.scroll_offset;
+    long long best = -1;
+    for (int i = 0; i < vt_state.prompt_mark_count; i++) {
+        int idx = (vt_state.prompt_mark_head - 1 - i + MAX_PROMPT_MARKS * 2) % MAX_PROMPT_MARKS;
+        long long mark = vt_state.prompt_marks[idx];
+        if (dir < 0) {
+            if (mark < top && mark > best) best = mark;
+        } else {
+            if (mark > top && (best < 0 || mark < best)) best = mark;
+        }
     }
+    if (best < 0) return;
+
+    long long offset = vt_state.lines_pushed - best;
+    if (offset < 0) offset = 0;
+    if (offset > vt_state.scrollback_count) offset = vt_state.scrollback_count;
+    vt_state.scroll_offset = (int)offset;
     needs_render = 1;
 }
 
+// True when the program asked for mouse events (?1000/?1002/?1003).
+int term_mouse_tracked(void) {
+    return vt_state.mouse_tracking_mode > 0;
+}
+
+// Caret rectangle in buffer pixels, so input methods can place their candidate
+// window next to the cursor.
+void term_cursor_pixel(int *x, int *y, int *w, int *h) {
+    int cw = g_cell_width > 0 ? g_cell_width : 1;
+    int ch = g_cell_height > 0 ? g_cell_height : 1;
+    int cx = vt_initialized ? vt_state.cursor_x : 0;
+    int cy = vt_initialized ? vt_state.cursor_y : 0;
+    if (x) *x = g_config.padding_left + cx * cw;
+    if (y) *y = g_config.padding_top + cy * ch;
+    if (w) *w = cw;
+    if (h) *h = ch;
+}
+
+#define TERMMIK_VERSION "1.0"
+
+static void usage(FILE *out) {
+    fprintf(out,
+            "Usage: termmik [options] [-e command [args...]]\n"
+            "\n"
+            "  -e, --exec CMD [ARGS]   run CMD instead of the shell\n"
+            "      --title TEXT        initial window title\n"
+            "  -h, --help              show this help and exit\n"
+            "  -v, --version           print the version and exit\n"
+            "\n"
+            "Configuration: ~/.config/termmiK/config (see CONFIG.md).\n");
+}
+
 int main(int argc, char **argv) {
-    (void)argc; (void)argv;
+    // --help/--version must not need (or complain about) the config file, and
+    // nothing after -e belongs to us.
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--exec") == 0) break;
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("TermmiK %s\n", TERMMIK_VERSION);
+            return 0;
+        }
+    }
+
+    // The config file loads before the rest of the options so they win.
     config_load();
+
+    const char *cli_title = NULL;
+    char **exec_argv = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--title") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "termmik: --title needs a value\n");
+                return 2;
+            }
+            cli_title = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--title=", 8) == 0) {
+            cli_title = arg + 8;
+            continue;
+        }
+        if (strcmp(arg, "-e") == 0 || strcmp(arg, "--exec") == 0) {
+            exec_argv = &argv[i + 1];
+            if (!exec_argv[0]) {
+                fprintf(stderr, "termmik: %s needs a command\n", arg);
+                return 2;
+            }
+            break;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "termmik: unknown option '%s'\n", arg);
+            usage(stderr);
+            return 2;
+        }
+        // A bare word starts the command, like `termmik htop`.
+        exec_argv = &argv[i];
+        break;
+    }
     base_font_size = g_config.font_size;
 
 #ifdef _HAS_WAYLAND
@@ -630,6 +901,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // --title only sets the starting title; OSC 0/2 from the application still
+    // takes over afterwards.
+    if (cli_title && g_backend->set_title) g_backend->set_title(cli_title);
+
 #ifdef _HAS_GPU
     if (g_config.gpu) {
         if (gpu_init() == 0) {
@@ -653,7 +928,7 @@ int main(int argc, char **argv) {
     }
 
     pid_t child_pid;
-    if (pty_spawn(&g_pty_fd, &child_pid, initial_rows, initial_cols) != 0) {
+    if (pty_spawn(&g_pty_fd, &child_pid, initial_rows, initial_cols, exec_argv) != 0) {
         my_print("Failed to spawn PTY\n");
         return 1;
     }

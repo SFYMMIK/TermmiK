@@ -133,6 +133,8 @@ void config_load(void) {
     g_config.fg_color = 0xdddddd;
     g_config.bg_color = 0x000000;
     copy_string(g_config.font_name, "monospace", 9, 256);
+    g_config.bold_font[0] = '\0';
+    g_config.italic_font[0] = '\0';
     g_config.font_size = 14;
     g_config.padding_left = 0;
     g_config.padding_right = 0;
@@ -144,6 +146,8 @@ void config_load(void) {
     g_config.cursor_blink = 2;
     g_config.scrollback_lines = 1000; // kept lean by default; raise in the config if wanted
     g_config.mouse_scroll_step = 3;
+    // Selections have always gone to the clipboard; PRIMARY comes with it.
+    g_config.copy_on_select = 1;
     g_config.selection_fg_set = 0;
     g_config.selection_bg_set = 0;
     g_config.selection_foreground = 0x000000;
@@ -168,6 +172,14 @@ void config_load(void) {
     // already paces to the display refresh). Set 30/60/144 to trade
     // smoothness for CPU/battery when apps animate faster than the cap.
     g_config.frame_rate = 0;
+    // 0 = auto: box-drawing glyphs come from the font when the primary face
+    // ships the whole block, the synthesizer otherwise.
+    g_config.line_art = 0;
+    // Ligatures are on when the font can do them; an empty feature list means
+    // "whatever liga/clig/calt the font defines".
+    g_config.ligatures = 1;
+    g_config.font_features[0] = '\0';
+    g_config.keyboard_protocol = 1;
 
     const char *home = getenv("HOME");
     if (!home) { snapshot_defaults(); return; }
@@ -242,6 +254,11 @@ void config_load(void) {
 
             if (starts_with(k, "font_name", key_len)) {
                 copy_string(g_config.font_name, v, val_len, 256);
+            } else if (starts_with(k, "bold_font", key_len)) {
+                // Empty means "the bold face of the font_name family".
+                copy_string(g_config.bold_font, v, val_len, 256);
+            } else if (starts_with(k, "italic_font", key_len)) {
+                copy_string(g_config.italic_font, v, val_len, 256);
             } else if (starts_with(k, "font_size", key_len)) {
                 g_config.font_size = parse_int(v, val_len);
             } else if (starts_with(k, "padding_x", key_len)) {
@@ -289,6 +306,8 @@ void config_load(void) {
                 g_config.scrollback_lines = parse_int(v, val_len);
             } else if (starts_with(k, "mouse_scroll_step", key_len)) {
                 g_config.mouse_scroll_step = parse_int(v, val_len);
+            } else if (starts_with(k, "copy_on_select", key_len)) {
+                g_config.copy_on_select = parse_int(v, val_len) != 0;
             } else if (starts_with(k, "selection_foreground", key_len)) {
                 g_config.selection_foreground = parse_hex(v, val_len);
                 g_config.selection_fg_set = 1;
@@ -373,6 +392,24 @@ void config_load(void) {
                     if (g_config.frame_rate < 0) g_config.frame_rate = 0;
                     if (g_config.frame_rate > 1000) g_config.frame_rate = 1000;
                 }
+            } else if (starts_with(k, "ligatures", key_len)) {
+                g_config.ligatures = parse_int(v, val_len) != 0;
+            } else if (starts_with(k, "font_features", key_len)) {
+                copy_string(g_config.font_features, v, val_len,
+                            (int)sizeof(g_config.font_features));
+            } else if (starts_with(k, "keyboard_protocol", key_len)) {
+                g_config.keyboard_protocol = parse_int(v, val_len) != 0;
+            } else if (key_len == 14 && strncmp(k, "kitty_keyboard", 14) == 0) {
+                // Old name of the same switch, accepted so old configs work.
+                g_config.keyboard_protocol = parse_int(v, val_len) != 0;
+            } else if (starts_with(k, "line_art", key_len)) {
+                // Box drawing: auto (font glyphs when the face has the whole
+                // block), procedural, or font with a procedural fallback.
+                char c0 = val_len > 0 ? v[0] : '\0';
+                if (c0 >= 'A' && c0 <= 'Z') c0 += 'a' - 'A';
+                if (c0 == 'p') g_config.line_art = 1;
+                else if (c0 == 'f') g_config.line_art = 2;
+                else g_config.line_art = 0;
             } else if (starts_with(k, "foreground", key_len)) {
                 g_config.fg_color = parse_hex(v, val_len);
             } else if (starts_with(k, "background", key_len)) {

@@ -22,6 +22,7 @@
 #include "render.h"
 #include "config.h"
 #include "font_list.h"
+#include "shape.h"
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -198,6 +199,11 @@ static unsigned char *g_mapped_buf = NULL;
 
 static unsigned char gamma_table[256];
 
+// Defined with the glyph machinery further down.
+static int is_procedural_glyph(uint32_t cp);
+int render_is_procedural(uint32_t cp);
+static void check_font_box_coverage(void);
+
 
 static void* map_font(const char *path) {
     int fd = open(path, O_RDONLY);
@@ -254,6 +260,324 @@ static int load_next_font(void) {
 // Drop every rasterized glyph so they are re-rendered at the current metrics.
 // Only the used-bitmaps and populated entries are touched, so untouched cache
 // pages stay uncommitted.
+// ---------------------------------------------------------------------------
+// Bold / italic faces
+// ---------------------------------------------------------------------------
+// Real bold/italic faces when the family has them; the renderers only fake the
+// style bits a glyph's face does not cover.
+
+typedef struct {
+    stbtt_fontinfo font;
+    float scale;
+    unsigned char *buf;    // mmap'd file, kept for the process lifetime
+    int loaded;
+    unsigned char covers;  // GLYPH_* bits this face really is
+} StyledFace;
+
+static StyledFace g_bold_face;
+static StyledFace g_italic_face;
+static StyledFace g_bold_italic_face;
+
+// Case-insensitive substring test for the style names in a font's name table.
+static int style_has(const char *style, const char *word) {
+    size_t n = strlen(word);
+    for (const char *p = style; *p; p++) {
+        size_t i = 0;
+        while (i < n && p[i]) {
+            char a = p[i];
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (a != word[i]) break;
+            i++;
+        }
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
+// Load one styled face. `same_family` non-NULL means the face has to belong to
+// the primary family (the derived case); an explicit config pattern may point
+// anywhere. `want` is the style the pattern is supposed to provide.
+static int load_styled_face(StyledFace *out, const char *pattern, unsigned want,
+                            const char *same_family) {
+    if (!pattern || !pattern[0]) return 0;
+    FontMatch m[1];
+    if (font_list_match(pattern, m, 1) != 1 || !m[0].outlines) return 0;
+    if (same_family && same_family[0] &&
+        strcmp(m[0].family, same_family) != 0 && strcmp(m[0].alias, same_family) != 0) return 0;
+    if ((want & GLYPH_BOLD) && !style_has(m[0].style, "bold")) return 0;
+    if ((want & GLYPH_ITALIC) && !style_has(m[0].style, "italic") &&
+        !style_has(m[0].style, "oblique")) return 0;
+    // Resolving back to the regular face would only disable the synthesized
+    // style, so treat that as "not available".
+    if (g_num_matches > 0 && strcmp(m[0].path, g_font_matches[0].path) == 0 &&
+        m[0].face == g_font_matches[0].face) return 0;
+
+    unsigned char *buf = map_font(m[0].path);
+    if (!buf) return 0;
+    int off = stbtt_GetFontOffsetForIndex(buf, m[0].face);
+    if (off < 0 || !stbtt_InitFont(&out->font, buf, off)) return 0;
+    out->buf = buf;
+    out->loaded = 1;
+    out->covers = (unsigned char)want;
+    out->scale = font_scale_for(&out->font);
+    return 1;
+}
+
+static void load_styled_faces(void) {
+    g_bold_face.loaded = g_italic_face.loaded = g_bold_italic_face.loaded = 0;
+    g_bold_face.covers = g_italic_face.covers = g_bold_italic_face.covers = 0;
+    if (g_num_matches <= 0) return;
+    const char *family = g_font_matches[0].family;
+    char pattern[320];
+
+    if (g_config.bold_font[0]) {
+        load_styled_face(&g_bold_face, g_config.bold_font, GLYPH_BOLD, NULL);
+    } else {
+        snprintf(pattern, sizeof(pattern), "%s:style=Bold", family);
+        load_styled_face(&g_bold_face, pattern, GLYPH_BOLD, family);
+    }
+    if (g_config.italic_font[0]) {
+        load_styled_face(&g_italic_face, g_config.italic_font, GLYPH_ITALIC, NULL);
+    } else {
+        snprintf(pattern, sizeof(pattern), "%s:style=Italic", family);
+        load_styled_face(&g_italic_face, pattern, GLYPH_ITALIC, family);
+    }
+    if (g_bold_face.loaded && g_italic_face.loaded) {
+        snprintf(pattern, sizeof(pattern), "%s:style=Bold Italic", family);
+        load_styled_face(&g_bold_italic_face, pattern, GLYPH_BOLD | GLYPH_ITALIC, family);
+    }
+}
+
+// Styled glyph cache: keyed by codepoint + style. It records misses too, so a
+// codepoint the styled face lacks is not re-probed on every frame.
+typedef struct {
+    uint32_t cp;
+    uint8_t style;
+    uint8_t state; // 0 = empty, 1 = bitmap, 2 = face lacks this codepoint
+    Glyph g;
+} StyleSlot;
+
+#define STYLE_CACHE_SIZE 2048 // power of two
+static StyleSlot *g_style_cache = NULL;
+
+static Glyph *styled_glyph(uint32_t cp, int style) {
+    if (!g_style_cache) {
+        g_style_cache = calloc(STYLE_CACHE_SIZE, sizeof(StyleSlot));
+        if (!g_style_cache) return NULL;
+    }
+    uint32_t h = (cp * 2654435761u + (uint32_t)style * 0x9E3779B9u) & (STYLE_CACHE_SIZE - 1);
+    for (int probe = 0; probe < 16; probe++) {
+        StyleSlot *s = &g_style_cache[(h + (uint32_t)probe) & (STYLE_CACHE_SIZE - 1)];
+        if (s->state != 0 && s->cp == cp && s->style == (uint8_t)style) {
+            return s->state == 1 ? &s->g : NULL;
+        }
+        if (s->state != 0) continue;
+
+        StyledFace *face = NULL;
+        int covers = 0;
+        if (style == (GLYPH_BOLD | GLYPH_ITALIC)) {
+            if (g_bold_italic_face.loaded) {
+                face = &g_bold_italic_face; covers = GLYPH_BOLD | GLYPH_ITALIC;
+            } else if (g_italic_face.loaded) {
+                face = &g_italic_face; covers = GLYPH_ITALIC;
+            } else if (g_bold_face.loaded) {
+                face = &g_bold_face; covers = GLYPH_BOLD;
+            }
+        } else if (style & GLYPH_BOLD) {
+            if (g_bold_face.loaded) { face = &g_bold_face; covers = GLYPH_BOLD; }
+        } else if (style & GLYPH_ITALIC) {
+            if (g_italic_face.loaded) { face = &g_italic_face; covers = GLYPH_ITALIC; }
+        }
+
+        s->cp = cp;
+        s->style = (uint8_t)style;
+        if (!face || stbtt_FindGlyphIndex(&face->font, (int)cp) == 0) {
+            s->state = 2; // regular glyph + synthesized style
+            return NULL;
+        }
+        int w = 0, hgt = 0, xoff = 0, yoff = 0;
+        unsigned char *bitmap = stbtt_GetCodepointBitmap(&face->font, 0, face->scale, (int)cp,
+                                                        &w, &hgt, &xoff, &yoff);
+        if (!bitmap) {
+            s->state = 2;
+            return NULL;
+        }
+        s->state = 1;
+        s->g.bitmap = bitmap;
+        s->g.w = w;
+        s->g.h = hgt;
+        s->g.xoff = xoff;
+        s->g.yoff = yoff;
+        s->g.in_atlas = 0;
+        s->g.style_ok = (unsigned char)covers;
+        return &s->g;
+    }
+    return NULL; // cache pressure: fall back to the regular glyph
+}
+
+// ---------------------------------------------------------------------------
+// Ligatures / font features (GSUB)
+// ---------------------------------------------------------------------------
+// Only the primary face is shaped, and only regular runs: bold and italic use
+// their own faces and stay one glyph per cell.
+static ShapeFont *g_shape = NULL;
+
+// Glyph-indexed cache for shaped glyphs (a ligature glyph has no codepoint).
+#define GID_CACHE_SIZE 2048 // power of two
+typedef struct {
+    uint32_t gid;
+    uint8_t used;
+    uint8_t pad[3];
+    Glyph g;
+} GidSlot;
+static GidSlot *g_gid_cache = NULL;
+
+int render_shaping_active(void) {
+    return g_config.ligatures && shape_font_usable(g_shape);
+}
+
+Glyph *render_glyph_index(uint32_t glyph) {
+    if (!g_num_fonts) return NULL;
+    if (!g_gid_cache) {
+        g_gid_cache = calloc(GID_CACHE_SIZE, sizeof(GidSlot));
+        if (!g_gid_cache) return NULL;
+    }
+    uint32_t h = (glyph * 2654435761u) & (GID_CACHE_SIZE - 1);
+    for (int probe = 0; probe < 16; probe++) {
+        GidSlot *slot = &g_gid_cache[(h + (uint32_t)probe) & (GID_CACHE_SIZE - 1)];
+        if (slot->used && slot->gid == glyph) return &slot->g;
+        if (slot->used) continue;
+
+        int w = 0, hh = 0, xoff = 0, yoff = 0;
+        unsigned char *bitmap = stbtt_GetGlyphBitmap(&g_fonts[0], 0, g_font_scales[0],
+                                                    (int)glyph, &w, &hh, &xoff, &yoff);
+        if (!bitmap) {
+            bitmap = malloc(1);
+            if (!bitmap) return NULL;
+            bitmap[0] = 0;
+            w = 1; hh = 1; xoff = 0; yoff = 0;
+        }
+        slot->used = 1;
+        slot->gid = glyph;
+        slot->g.bitmap = bitmap;
+        slot->g.w = w;
+        slot->g.h = hh;
+        slot->g.xoff = xoff;
+        slot->g.yoff = yoff;
+        slot->g.in_atlas = 0;
+        slot->g.style_ok = 0;
+        return &slot->g;
+    }
+    return NULL;
+}
+
+// Shaped rows are cached by content hash: the GPU renderer re-emits the whole
+// screen every frame and must not walk the GSUB lookups every time.
+#define SHAPE_ROW_CACHE 8
+typedef struct {
+    uint64_t hash;
+    int cols;
+    int n;
+    ShapedCell cells[1024];
+} ShapedRow;
+static ShapedRow g_shaped_cache[SHAPE_ROW_CACHE];
+static int g_shaped_cache_next = 0;
+
+static uint64_t row_hash(const Cell *row, int cols) {
+    uint64_t h = 1469598103934665603ull;
+    const unsigned char *p = (const unsigned char *)row;
+    size_t bytes = (size_t)cols * sizeof(Cell);
+    for (size_t i = 0; i < bytes; i++) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+int render_shape_row(const Cell *row, int cols, int x0, int x1,
+                     ShapedCell *out, int cap) {
+    if (!row || !render_shaping_active() || !out || cap <= 0) return 0;
+    if (cols <= 0 || cols > 1024) return 0;
+    (void)x0;
+    (void)x1;
+
+    uint64_t hash = row_hash(row, cols);
+    for (int k = 0; k < SHAPE_ROW_CACHE; k++) {
+        ShapedRow *c = &g_shaped_cache[k];
+        if (c->cols == cols && c->hash == hash && c->n > 0) {
+            int n = c->n < cap ? c->n : cap;
+            for (int i = 0; i < n; i++) out[i] = c->cells[i];
+            return n;
+        }
+    }
+
+    int written = 0;
+    int i = 0;
+    while (i < cols) {
+        // A run is a stretch of regular single-width printable cells.
+        Cell c = row[i];
+        if ((c.attrs & (CELL_WIDE | CELL_TRAIL | CELL_BOLD | CELL_ITALIC)) ||
+            c.char_code < 33 || c.char_code > 0x10FFFF ||
+            is_procedural_glyph(c.char_code)) {
+            if (written >= cap) return 0;
+            out[written].glyph = stbtt_FindGlyphIndex(&g_fonts[0], (int)c.char_code);
+            out[written].start = (uint16_t)i;
+            out[written].span = 1;
+            written++;
+            i++;
+            continue;
+        }
+
+        int run_start = i;
+        uint32_t glyphs[256];
+        uint16_t clusters[256];
+        int n = 0;
+        while (i < cols && n < 256) {
+            Cell r = row[i];
+            if ((r.attrs & (CELL_WIDE | CELL_TRAIL | CELL_BOLD | CELL_ITALIC)) ||
+                r.char_code < 33 || r.char_code > 0x10FFFF ||
+                is_procedural_glyph(r.char_code)) break;
+            glyphs[n] = (uint32_t)stbtt_FindGlyphIndex(&g_fonts[0], (int)r.char_code);
+            clusters[n] = (uint16_t)n;
+            n++;
+            i++;
+        }
+        if (n == 0) { i++; continue; }
+
+        ShapedGlyph shaped[256];
+        int got = shape_run(g_shape, glyphs, clusters, n, shaped, 256);
+        if (got <= 0) {
+            for (int k = 0; k < n; k++) {
+                if (written >= cap) return 0;
+                out[written].glyph = glyphs[k];
+                out[written].start = (uint16_t)(run_start + k);
+                out[written].span = 1;
+                written++;
+            }
+            continue;
+        }
+        for (int k = 0; k < got; k++) {
+            int start = run_start + shaped[k].cluster;
+            int next = (k + 1 < got) ? run_start + shaped[k + 1].cluster : run_start + n;
+            int span = next - start;
+            if (span < 1) span = 1;
+            if (written >= cap) return 0;
+            out[written].glyph = shaped[k].glyph;
+            out[written].start = (uint16_t)start;
+            out[written].span = (uint16_t)span;
+            written++;
+        }
+    }
+
+    ShapedRow *slot = &g_shaped_cache[g_shaped_cache_next];
+    g_shaped_cache_next = (g_shaped_cache_next + 1) % SHAPE_ROW_CACHE;
+    slot->hash = hash;
+    slot->cols = cols;
+    slot->n = written < 1024 ? written : 1024;
+    for (int k = 0; k < slot->n; k++) slot->cells[k] = out[k];
+    return written;
+}
+
 static void clear_glyph_caches(void) {
     for (int w = 0; w < GLYPH_CACHE_SIZE / 64; w++) {
         uint64_t bits = g_glyph_used[w];
@@ -282,7 +606,53 @@ static void clear_glyph_caches(void) {
             g_wide_used[w] = 0;
         }
     }
+    if (g_style_cache) {
+        for (int i = 0; i < STYLE_CACHE_SIZE; i++) {
+            if (g_style_cache[i].state == 1 && g_style_cache[i].g.bitmap)
+                my_free(g_style_cache[i].g.bitmap);
+            g_style_cache[i].state = 0;
+            g_style_cache[i].g.bitmap = NULL;
+            g_style_cache[i].g.in_atlas = 0;
+        }
+    }
+    // Shaped glyphs are rasterized at the old scale, so they go too.
+    if (g_gid_cache) {
+        for (int i = 0; i < GID_CACHE_SIZE; i++) {
+            if (g_gid_cache[i].used && g_gid_cache[i].g.bitmap) my_free(g_gid_cache[i].g.bitmap);
+            g_gid_cache[i].used = 0;
+            g_gid_cache[i].g.bitmap = NULL;
+            g_gid_cache[i].g.in_atlas = 0;
+        }
+    }
     if (g_glyph_reset_cb) g_glyph_reset_cb();
+}
+
+// Drops the atlas placement of every cached glyph without freeing the bitmaps:
+// used when the GPU atlas has to be rebuilt mid-session.
+void render_reset_atlas_flags(void) {
+    for (int w = 0; w < GLYPH_CACHE_SIZE / 64; w++) {
+        uint64_t bits = g_glyph_used[w];
+        while (bits) {
+            int b = __builtin_ctzll(bits);
+            bits &= bits - 1;
+            g_glyph_cache[w * 64 + b].in_atlas = 0;
+        }
+    }
+    if (g_wide_cache) {
+        for (int i = 0; i < WIDE_CACHE_SIZE; i++) {
+            if (g_wide_cache[i].used) g_wide_cache[i].g.in_atlas = 0;
+        }
+    }
+    if (g_style_cache) {
+        for (int i = 0; i < STYLE_CACHE_SIZE; i++) {
+            if (g_style_cache[i].state == 1) g_style_cache[i].g.in_atlas = 0;
+        }
+    }
+    if (g_gid_cache) {
+        for (int i = 0; i < GID_CACHE_SIZE; i++) {
+            if (g_gid_cache[i].used) g_gid_cache[i].g.in_atlas = 0;
+        }
+    }
 }
 
 // (Re)compute the cell metrics from the current font size and scale.
@@ -296,6 +666,12 @@ static void recompute_cell_metrics(void) {
     g_cell_height = (int)ceilf((ascent - descent + lineGap) * g_font_scales[0]);
     if (g_cell_height < 1) g_cell_height = 18;
     g_baseline = (int)roundf(ascent * g_font_scales[0]);
+
+    // Styled faces keep their own scale but share the pixel height, so the
+    // grid and baseline never move when bold/italic text appears.
+    if (g_bold_face.loaded) g_bold_face.scale = font_scale_for(&g_bold_face.font);
+    if (g_italic_face.loaded) g_italic_face.scale = font_scale_for(&g_italic_face.font);
+    if (g_bold_italic_face.loaded) g_bold_italic_face.scale = font_scale_for(&g_bold_italic_face.font);
 
     int advance, lsb;
     stbtt_GetCodepointHMetrics(&g_fonts[0], 'M', &advance, &lsb);
@@ -362,9 +738,15 @@ int render_init(const char *font_pattern) {
     while (g_num_fonts == 0 && load_next_font()) {
         // keep trying until one face loads
     }
+    load_styled_faces();
+    if (g_num_fonts > 0) {
+        g_shape = shape_font_create(g_fonts[0].data, g_fonts[0].fontstart,
+                                    g_config.font_features[0] ? g_config.font_features : NULL);
+    }
     // The caches live in BSS (already zero) and untouched pages are never
     // faulted in; the metrics are computed once here.
     recompute_cell_metrics();
+    check_font_box_coverage();
 
     // Load the configured background image (kept for the process lifetime)
     if (g_config.background_image[0]) {
@@ -414,6 +796,7 @@ static Glyph *wide_glyph_lookup(uint32_t cp) {
             g_wide_used[idx >> 6] |= 1ull << (idx & 63);
             s->g.bitmap = bitmap;
             s->g.w = w; s->g.h = h2; s->g.xoff = xoff; s->g.yoff = yoff;
+            s->g.style_ok = 0;
             return &s->g;
         }
         if (s->cp == cp) return &s->g;
@@ -666,6 +1049,32 @@ static int is_procedural_glyph(uint32_t cp) {
     return (cp >= 0x23BA && cp <= 0x23BD) || (cp >= 0x2500 && cp <= 0x259F);
 }
 
+int render_is_procedural(uint32_t cp) {
+    return is_procedural_glyph(cp);
+}
+
+// Whether the primary face covers the whole box-drawing block: if so its own
+// (antialiased) line art looks better than synthesized geometry. Block elements
+// and scan lines always stay procedural.
+static int g_font_box_drawing = 0;
+
+static void check_font_box_coverage(void) {
+    g_font_box_drawing = 0;
+    if (g_num_fonts <= 0) return;
+    for (uint32_t cp = 0x2500; cp <= 0x257F; cp++) {
+        if (stbtt_FindGlyphIndex(&g_fonts[0], (int)cp) == 0) return;
+    }
+    g_font_box_drawing = 1;
+}
+
+// True when cp should be rasterized from the font instead of synthesized.
+static int font_line_art(uint32_t cp) {
+    if (cp < 0x2500 || cp > 0x257F) return 0;
+    if (g_config.line_art == 1) return 0; // procedural
+    if (g_config.line_art == 2) return 1; // font, synthesize only on a miss
+    return g_font_box_drawing;            // auto
+}
+
 static void synth_glyph(uint32_t cp, unsigned char *bm, int w, int h) {
     if (cp >= 0x23BA && cp <= 0x23BD) synth_scanline_glyph(bm, w, h, cp);
     else if (cp >= 0x2580 && cp <= 0x259F) synth_block_glyph(bm, w, h, cp);
@@ -677,8 +1086,14 @@ static void synth_glyph(uint32_t cp, unsigned char *bm, int w, int h) {
 
 // Shared glyph lookup for the CPU and GPU renderers: returns the cached glyph
 // for a codepoint, rasterizing it (font or procedural) on first use.
-Glyph *render_lookup_glyph(uint32_t cp, int wide) {
+Glyph *render_lookup_glyph(uint32_t cp, int wide, int style) {
     if (g_num_matches <= 0) return NULL;
+    // Procedural line art keeps the synthesized path (and the double strike for
+    // bold): a styled face would break the seamless joins.
+    if (style && !wide && cp >= 32 && !is_procedural_glyph(cp)) {
+        Glyph *styled = styled_glyph(cp, style);
+        if (styled) return styled;
+    }
     if (wide) {
         if (cp >= 32 && cp != ' ') return wide_glyph_lookup(cp);
         return NULL;
@@ -688,7 +1103,9 @@ Glyph *render_lookup_glyph(uint32_t cp, int wide) {
         if (!g_glyph_cache[cp].bitmap) {
             int w = 0, h = 0, xoff = 0, yoff = 0;
             unsigned char *bitmap = NULL;
-            if (is_procedural_glyph(cp)) {
+            int synth = is_procedural_glyph(cp) && !font_line_art(cp);
+            if (!synth) bitmap = rasterize_from_fonts(cp, &w, &h, &xoff, &yoff);
+            if (!bitmap && is_procedural_glyph(cp)) {
                 w = g_cell_width; h = g_cell_height;
                 bitmap = calloc(1, w * h);
                 if (bitmap) {
@@ -700,14 +1117,12 @@ Glyph *render_lookup_glyph(uint32_t cp, int wide) {
                 }
             }
             if (!bitmap) {
-                bitmap = rasterize_from_fonts(cp, &w, &h, &xoff, &yoff);
-            }
-            if (!bitmap) {
                 bitmap = malloc(1); bitmap[0] = 0; w = 1; h = 1; xoff = 0; yoff = 0;
             }
             g_glyph_cache[cp].bitmap = bitmap;
             g_glyph_cache[cp].w = w; g_glyph_cache[cp].h = h;
             g_glyph_cache[cp].xoff = xoff; g_glyph_cache[cp].yoff = yoff;
+            g_glyph_cache[cp].style_ok = 0;
             g_glyph_used[cp >> 6] |= 1ull << (cp & 63);
         }
         return &g_glyph_cache[cp];
@@ -926,6 +1341,37 @@ static void draw_row_span(VTState *state, int y, int x0, int x1, const Cell *row
     if (start_y >= g_height) return;
     Cell blank = blank_row_cell();
 
+    // Ligatures/font features: lay the row out once and let the per-cell loop
+    // draw a shaped glyph across the cells it covers. Rows the cursor or a
+    // selection touches stay per-cell.
+    static ShapedCell shaped[1024];
+    static uint32_t shaped_gid[1024];
+    static int16_t shaped_span[1024]; // >0 draw n cells, <0 covered, 0 per-cell
+    int shaping = 0;
+    int span_base = 0;
+    if (row && x1 > x0 && render_shaping_active()) {
+        int touches = cursor_shown_now && state->cursor_y == y - state->scroll_offset &&
+                      state->cursor_x >= x0 && state->cursor_x < x1;
+        if (!touches && sel_on && (y - state->scroll_offset) >= r1 &&
+            (y - state->scroll_offset) <= r2) touches = 1;
+        int n = render_shape_row(row, state->cols, x0, x1, shaped, 1024);
+        if (n > 0 && !touches) {
+            int width = x1 - x0;
+            if (width > 1024) width = 1024;
+            for (int i = 0; i < width; i++) { shaped_span[i] = 0; shaped_gid[i] = 0; }
+            for (int k = 0; k < n; k++) {
+                int start = shaped[k].start - x0;
+                int span = shaped[k].span;
+                if (start < 0 || start >= width) continue;
+                shaped_gid[start] = shaped[k].glyph;
+                shaped_span[start] = (int16_t)span;
+                for (int t = 1; t < span && start + t < width; t++) shaped_span[start + t] = -1;
+            }
+            shaping = 1;
+            span_base = x0;
+        }
+    }
+
     for (int x = x0; x < x1; x++) {
         Cell c = row ? row[x] : blank;
 
@@ -953,7 +1399,9 @@ static void draw_row_span(VTState *state, int y, int x0, int x1, const Cell *row
         }
 
         int is_cursor = (cursor_shown_now && logical_y == state->cursor_y && x == state->cursor_x);
-        if (is_cursor && g_config.cursor_shape == 0) {
+        // Unfocused: outline instead of a filled block.
+        int hollow_cursor = is_cursor && g_config.cursor_shape == 0 && !g_window_focused;
+        if (is_cursor && g_config.cursor_shape == 0 && !hollow_cursor) {
             bg = g_config.cursor_color;
             fg = g_config.cursor_text_color_set ? g_config.cursor_text_color : c.bg_color;
         }
@@ -979,16 +1427,35 @@ static void draw_row_span(VTState *state, int y, int x0, int x1, const Cell *row
             // Shared with the GPU renderer; handles procedural glyphs, the
             // direct narrow cache, the wide/astral hash cache and lazy
             // fallback-font loading in one place.
-            Glyph *b = render_lookup_glyph(c.char_code, (cattrs & CELL_WIDE) ? 1 : 0);
+            int style = 0;
+            if (cattrs & CELL_BOLD) style |= GLYPH_BOLD;
+            if (cattrs & CELL_ITALIC) style |= GLYPH_ITALIC;
+            int shaped_here = 0;
+            if (shaping) {
+                int idx = x - span_base;
+                if (idx >= 0 && idx < 1024) {
+                    if (shaped_span[idx] < 0) continue;      // covered by a ligature
+                    if (shaped_span[idx] > 0) {
+                        shaped_here = shaped_span[idx];
+                        cell_w = shaped_here * g_cell_width;
+                        style = 0; // shaped runs are regular text only
+                    }
+                }
+            }
+            Glyph *b = shaped_here ? render_glyph_index(shaped_gid[x - span_base])
+                                   : render_lookup_glyph(c.char_code, (cattrs & CELL_WIDE) ? 1 : 0, style);
 
-            if (b && b->bitmap && c.char_code != ' ') {
-                int passes = (cattrs & CELL_BOLD) ? 2 : 1;
+            if (b && b->bitmap && (c.char_code != ' ' || shaped_here)) {
+                // A real bold/italic face already carries the style; only the
+                // bits it does not cover are synthesized.
+                int real_bold = (style & GLYPH_BOLD) && (b->style_ok & GLYPH_BOLD);
+                int real_italic = (style & GLYPH_ITALIC) && (b->style_ok & GLYPH_ITALIC);
+                int synth_italic = (cattrs & CELL_ITALIC) && !real_italic;
+                int passes = ((cattrs & CELL_BOLD) && !real_bold) ? 2 : 1;
                 uint32_t fg_r = (fg >> 16) & 0xFF, fg_g = (fg >> 8) & 0xFF, fg_b = fg & 0xFF;
-                // Glyphs are clipped to their cell box so a repaint of one
-                // cell can never leave ink in a neighbouring cell's pixels.
-                // Italic is the exception: its shear leans past the cell edge,
-                // so rows containing italic cells are repainted in full.
-                int clip_h = !(cattrs & CELL_ITALIC);
+                // Clip ink to the cell box (italic shear and shaped ligatures
+                // overhang; those rows are repainted whole).
+                int clip_h = shaped_here ? 0 : !synth_italic;
                 int clip_x0 = start_x, clip_x1 = start_x + cell_w;
                 int clip_y1 = start_y + g_cell_height;
                 if (clip_y1 > g_height) clip_y1 = g_height;
@@ -1002,7 +1469,7 @@ static void draw_row_span(VTState *state, int y, int x0, int x1, const Cell *row
                     for (int cy = 0; cy < h; cy++) {
                         // Italic: shear proportional to height above the baseline
                         int shear = 0;
-                        if (cattrs & CELL_ITALIC) {
+                        if (synth_italic && !render_is_procedural(c.char_code)) {
                             shear = (g_baseline - (b->yoff + cy)) / 3;
                         }
                         int pY = start_y + yoff + cy;
@@ -1068,7 +1535,31 @@ static void draw_row_span(VTState *state, int y, int x0, int x1, const Cell *row
 
         if (is_cursor) {
             uint32_t c_color = g_config.cursor_color | 0xFF000000;
-            if (g_config.cursor_shape == 1) {
+            if (hollow_cursor) {
+                int t = line_thickness(g_cell_height);
+                if (t > 2) t = 2;
+                int right = start_x + cell_w - 1;
+                int bottom = start_y + g_cell_height - 1;
+                for (int k = 0; k < t; k++) {
+                    for (int cx = 0; cx < cell_w; cx++) {
+                        int sx = start_x + cx;
+                        if (sx >= 0 && sx < g_width) {
+                            if (start_y + k >= 0 && start_y + k < g_height)
+                                g_framebuffer[(start_y + k) * g_width + sx] = c_color;
+                            if (bottom - k >= 0 && bottom - k < g_height)
+                                g_framebuffer[(bottom - k) * g_width + sx] = c_color;
+                        }
+                    }
+                    for (int cy = 0; cy < g_cell_height; cy++) {
+                        int sy = start_y + cy;
+                        if (sy < 0 || sy >= g_height) continue;
+                        if (start_x + k >= 0 && start_x + k < g_width)
+                            g_framebuffer[sy * g_width + start_x + k] = c_color;
+                        if (right - k >= 0 && right - k < g_width)
+                            g_framebuffer[sy * g_width + right - k] = c_color;
+                    }
+                }
+            } else if (g_config.cursor_shape == 1) {
                 int cy = start_y + g_cell_height - 2;
                 for (int cx = 0; cx < cell_w; cx++) {
                     int sx = start_x + cx;
@@ -1186,6 +1677,10 @@ int render_draw(VTState *state) {
             if ((state->cursor_y == logical_y && cursor_shown_now) ||
                 (sh && sh->cursor_y == logical_y && sh->cursor_on)) full_row = 1;
         }
+
+        // A ligature can span any two cells, so a partial run could start in
+        // the middle of one and leave a stale half behind.
+        if (!full_row && render_shaping_active()) full_row = 1;
 
         if (!full_row) {
             if (!src) {

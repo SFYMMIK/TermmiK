@@ -121,7 +121,8 @@ static int find_table(const unsigned char *buf, size_t len, size_t face_off,
 // Read family (nameID 1/16), style (nameID 2) and the monospace hints from
 // one face of a font file. Returns 0 when the face has no usable name table.
 static int face_names(const unsigned char *buf, size_t len, int face,
-                      char *family, size_t fam_cap, char *style, size_t style_cap,
+                      char *family, size_t fam_cap, char *alias, size_t alias_cap,
+                      char *style, size_t style_cap,
                       int *monospace, int *outlines) {
     size_t face_off = 0;
     if (len >= 16 && memcmp(buf, "ttcf", 4) == 0) {
@@ -134,6 +135,7 @@ static int face_names(const unsigned char *buf, size_t len, int face,
     if (face_off + 12 > len) return 0;
 
     family[0] = '\0';
+    alias[0] = '\0';
     style[0] = '\0';
     *monospace = 0;
 
@@ -165,7 +167,10 @@ static int face_names(const unsigned char *buf, size_t len, int face,
         if (count < 0 || (size_t)(6 + 12 * count) > name_len) {
             count = (int)((name_len - 6) / 12);
         }
-        int fam_best = -1, sty_best = -1;
+        char fam1[96], fam16[96];
+        int fam1_pref = -1, fam16_pref = -1, sty_best = -1;
+        fam1[0] = '\0';
+        fam16[0] = '\0';
         for (int i = 0; i < count; i++) {
             const unsigned char *rec = name + 6 + (size_t)i * 12;
             int platform = rd16(rec);
@@ -187,9 +192,22 @@ static int face_names(const unsigned char *buf, size_t len, int face,
             const unsigned char *s = name + str_off + noff;
             if (name_id == 2) {
                 if (pref > sty_best) { sty_best = pref; decode_name(s, nlen, utf16, style, style_cap); }
+            } else if (name_id == 1) {
+                if (pref > fam1_pref) { fam1_pref = pref; decode_name(s, nlen, utf16, fam1, sizeof(fam1)); }
             } else {
-                if (pref > fam_best) { fam_best = pref; decode_name(s, nlen, utf16, family, fam_cap); }
+                if (pref > fam16_pref) { fam16_pref = pref; decode_name(s, nlen, utf16, fam16, sizeof(fam16)); }
             }
+        }
+        // nameID 1 is the classical family and 16 the typographic one; the
+        // better attributed one becomes the family, the other the alias.
+        if (fam1[0] && fam16[0]) {
+            int prefer1 = (fam1_pref >= fam16_pref);
+            snprintf(family, fam_cap, "%s", prefer1 ? fam1 : fam16);
+            if (strcmp(fam1, fam16) != 0) {
+                snprintf(alias, alias_cap, "%s", prefer1 ? fam16 : fam1);
+            }
+        } else if (fam1[0] || fam16[0]) {
+            snprintf(family, fam_cap, "%s", fam1[0] ? fam1 : fam16);
         }
     }
     return family[0] != '\0';
@@ -294,11 +312,17 @@ static int coverage_bonus(const char *family) {
 // How well a face fits "family:options". Higher is better, 0 = fallback.
 static int score_face(const char *family_key, const char *opts, int want_bold,
                       int want_italic, int want_regular,
-                      const char *face_family, const char *face_style, int mono) {
-    char nfam[96], nface[96], nstyle[64];
+                      const char *face_family, const char *face_alias,
+                      const char *face_style, int mono) {
+    char nfam[96], nface[96], nalias[96], nstyle[64];
     normalize(family_key, nfam, sizeof(nfam));
     normalize(face_family, nface, sizeof(nface));
+    normalize(face_alias, nalias, sizeof(nalias));
     normalize(face_style, nstyle, sizeof(nstyle));
+    int has_alias = nalias[0] != '\0' && strcmp(nalias, nface) != 0;
+    int fam_exact = strcmp(nface, nfam) == 0 || (has_alias && strcmp(nalias, nfam) == 0);
+    int fam_partial = str_contains(nface, nfam) || str_contains(nfam, nface) ||
+                      (has_alias && (str_contains(nalias, nfam) || str_contains(nfam, nalias)));
 
     int match = 0;
     int generic = 0;
@@ -316,9 +340,9 @@ static int score_face(const char *family_key, const char *opts, int want_bold,
         generic = 1;
         if (str_contains(nface, "serif") && !str_contains(nface, "sans")) match = 480;
         if (mono) match -= 50;
-    } else if (strcmp(nface, nfam) == 0) {
+    } else if (fam_exact) {
         match = 1000;
-    } else if (str_contains(nface, nfam) || str_contains(nfam, nface)) {
+    } else if (fam_partial) {
         match = 650;
     } else {
         // Family lists: "First, Second" — any later entry is a weaker match.
@@ -332,7 +356,8 @@ static int score_face(const char *family_key, const char *opts, int want_bold,
             sub[len] = '\0';
             char nsub[96];
             normalize(sub, nsub, sizeof(nsub));
-            if (nsub[0] && strcmp(nface, nsub) == 0) { match = 550; break; }
+            if (nsub[0] && (strcmp(nface, nsub) == 0 ||
+                            (has_alias && strcmp(nalias, nsub) == 0))) { match = 550; break; }
             comma = nxt;
         }
     }
@@ -446,13 +471,14 @@ static void scan_file(ScanCtx *ctx, const char *path) {
         faces = (n > 32) ? 32 : (int)n; // sanity cap for collections
     }
 
-    char family[96], style[64];
+    char family[96], alias[96], style[64];
     int mono, outlines;
     for (int f = 0; f < faces && ctx->count < ctx->max; f++) {
-        if (!face_names(buf, len, f, family, sizeof(family), style, sizeof(style), &mono, &outlines)) continue;
+        if (!face_names(buf, len, f, family, sizeof(family), alias, sizeof(alias),
+                        style, sizeof(style), &mono, &outlines)) continue;
         if (!outlines) continue; // unrenderable bitmap face (color emoji etc.)
         int score = score_face(ctx->family_key, ctx->opts, ctx->want_bold,
-                               ctx->want_italic, ctx->want_regular, family, style, mono);
+                               ctx->want_italic, ctx->want_regular, family, alias, style, mono);
         if (score == 0) score = fallback_bonus(family); // fallback ordering only
         Candidate *c = &ctx->cands[ctx->count++];
         c->m.score = score;
@@ -462,6 +488,7 @@ static void scan_file(ScanCtx *ctx, const char *path) {
         c->m.outlines = outlines;
         snprintf(c->m.path, sizeof(c->m.path), "%s", path);
         snprintf(c->m.family, sizeof(c->m.family), "%s", family);
+        snprintf(c->m.alias, sizeof(c->m.alias), "%s", alias);
         snprintf(c->m.style, sizeof(c->m.style), "%s", style);
     }
     munmap((void *)buf, len);
@@ -555,6 +582,7 @@ int font_list_match(const char *pattern, FontMatch *out, int max) {
                 close(fd);
                 if (buf != MAP_FAILED) {
                     face_names(buf, (size_t)st.st_size, 0, out[0].family, sizeof(out[0].family),
+                               out[0].alias, sizeof(out[0].alias),
                                style, sizeof(style), &mono, &outlines);
                     out[0].monospace = mono;
                     out[0].outlines = outlines;

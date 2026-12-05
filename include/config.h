@@ -26,6 +26,8 @@ typedef struct {
     uint32_t fg_color;
     uint32_t bg_color;
     char font_name[256];
+    char bold_font[256];        // empty = bold face of font_name's family
+    char italic_font[256];      // empty = italic face of font_name's family
     int font_size;
     int padding_left;
     int padding_right;
@@ -37,6 +39,7 @@ typedef struct {
     int cursor_blink; // 0=hidden, 1=blinking, 2=steady always visible
     int scrollback_lines;
     int mouse_scroll_step;
+    int copy_on_select;     // 1 = a selection fills CLIPBOARD and PRIMARY
     int selection_fg_set;
     int selection_bg_set;
     uint32_t selection_foreground;
@@ -61,6 +64,10 @@ typedef struct {
     int adjust_baseline;
     int gpu;                    // 1 = try the EGL/GLES renderer (default), 0 = CPU only
     int frame_rate;             // max presented frames per second (0 = unlimited)
+    int line_art;               // 0 = auto, 1 = procedural, 2 = font glyphs
+    int ligatures;              // 1 = apply GSUB (font_features) to cell runs
+    char font_features[128];    // "+ss01 -liga" style OpenType tags
+    int keyboard_protocol;      // 0 = ignore the CSI u keyboard protocol
 } TermConfig;
 
 extern TermConfig g_config;

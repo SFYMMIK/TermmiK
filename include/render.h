@@ -27,12 +27,20 @@ extern int g_cell_height;
 extern int g_baseline;
 
 // A rasterized glyph (CPU bitmap + GPU atlas placement, filled lazily).
+// Which face a cell asks for. A face that is not installed (or that lacks the
+// codepoint) falls back to the regular glyph and the renderer synthesizes the
+// style, so bold/italic never disappear.
+#define GLYPH_BOLD   (1u << 0)
+#define GLYPH_ITALIC (1u << 1)
+
 typedef struct {
     unsigned char *bitmap;
     int w, h, xoff, yoff;
     // GPU atlas cache — set by gpu.c after uploading
     float u0, v0, u1, v1;
     int in_atlas;
+    // GLYPH_* bits this bitmap genuinely carries; the rest is synthesized.
+    unsigned char style_ok;
 } Glyph;
 
 int render_init(const char *font_pattern);
@@ -67,8 +75,35 @@ extern int g_damage_y0, g_damage_y1;
 
 int64_t bell_now_ms(void);
 
+// A shaped glyph covering one or more cells of a row.
+typedef struct {
+    uint32_t glyph;  // glyph index in the primary face
+    uint16_t start;  // first cell column
+    uint16_t span;   // number of cells it covers (1 for a normal glyph)
+} ShapedCell;
+
+// True when shaping (ligatures / font features) is active.
+int render_shaping_active(void);
+
+// Lays out `row` columns [x0, x1) with the font's GSUB substitutions. Returns
+// how many ShapedCell entries were written, or 0 when shaping is off, the face
+// has no GSUB, or the run is not shapeable (bold/italic, wide cells).
+int render_shape_row(const Cell *row, int cols, int x0, int x1,
+                     ShapedCell *out, int cap);
+
+// Glyph for a glyph index of the primary face (used by shaped runs).
+Glyph *render_glyph_index(uint32_t glyph);
+
+// Clear the atlas placement of every cached glyph (the GPU renderer rebuilds
+// its atlas and re-uploads on demand).
+void render_reset_atlas_flags(void);
+
+// True for the codepoints the renderer draws itself (line art, block elements,
+// scan lines). Those are never sheared for italic: the geometry is ours.
+int render_is_procedural(uint32_t cp);
+
 // Shared glyph machinery (used by the CPU and GPU renderers)
-Glyph *render_lookup_glyph(uint32_t cp, int wide);
+Glyph *render_lookup_glyph(uint32_t cp, int wide, int style);
 unsigned char render_gamma(unsigned char v);
 const unsigned char *render_bg_image(int *w, int *h);
 

@@ -42,7 +42,7 @@ static int g_depth;
 static int x11_gl_active = 0;
 
 static char *x11_clipboard_text = NULL;
-static Atom atom_CLIPBOARD, atom_UTF8_STRING, atom_TARGETS;
+static Atom atom_CLIPBOARD, atom_UTF8_STRING, atom_TARGETS, atom_PRIMARY;
 static Atom x11_paste_target = None; // tracks in-flight paste conversion
 
 static void x11_destroy_buffer(void);
@@ -52,11 +52,21 @@ static void x11_set_clipboard(const char *text) {
     if (x11_clipboard_text) free(x11_clipboard_text);
     x11_clipboard_text = strdup(text);
     XSetSelectionOwner(g_dpy, atom_CLIPBOARD, g_win, CurrentTime);
+    // Selecting text traditionally fills PRIMARY too; that is what
+    // middle-click pastes in other programs.
+    if (atom_PRIMARY) XSetSelectionOwner(g_dpy, atom_PRIMARY, g_win, CurrentTime);
 }
 
 static void x11_get_clipboard(void) {
     x11_paste_target = atom_UTF8_STRING;
     XConvertSelection(g_dpy, atom_CLIPBOARD, atom_UTF8_STRING, atom_CLIPBOARD, g_win, CurrentTime);
+}
+
+// Middle click: paste the PRIMARY selection. The reply is handled by the same
+// SelectionNotify path; the event carries the selection it belongs to.
+static void x11_get_primary(void) {
+    x11_paste_target = atom_UTF8_STRING;
+    XConvertSelection(g_dpy, atom_PRIMARY, atom_UTF8_STRING, atom_CLIPBOARD, g_win, CurrentTime);
 }
 
 static int x11_get_timer_fd(void) {
@@ -97,7 +107,7 @@ static int x11_init(const char *font_pattern) {
     attr.colormap = XCreateColormap(g_dpy, root, g_visual, AllocNone);
     attr.border_pixel = 0;
     attr.background_pixel = 0;
-    attr.event_mask = ExposureMask | KeyPressMask | StructureNotifyMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask;
+    attr.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask | StructureNotifyMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask | LeaveWindowMask;
 
     // Size the initial window relative to the screen (window_scale), matching
     // the Wayland backend behavior.
@@ -119,6 +129,7 @@ static int x11_init(const char *font_pattern) {
                           CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &attr);
 
     atom_CLIPBOARD = XInternAtom(g_dpy, "CLIPBOARD", False);
+    atom_PRIMARY = XInternAtom(g_dpy, "PRIMARY", False);
     atom_UTF8_STRING = XInternAtom(g_dpy, "UTF8_STRING", False);
     atom_TARGETS = XInternAtom(g_dpy, "TARGETS", False);
 
@@ -247,6 +258,24 @@ static int special_key_for_keysym(KeySym ks) {
     return -1;
 }
 
+// Re-evaluate the Ctrl+hover URL underline. Modifier changes do not produce
+// pointer motion, so the current position has to be queried.
+static void x11_update_hover(void) {
+    Window root_ret, child_ret;
+    int root_x, root_y, win_x, win_y;
+    unsigned int mask = 0;
+    if (!XQueryPointer(g_dpy, g_win, &root_ret, &child_ret, &root_x, &root_y,
+                       &win_x, &win_y, &mask)) {
+        term_hover(-1, -1, 0);
+        return;
+    }
+    int mods = 0;
+    if (mask & ShiftMask) mods |= 1;
+    if (mask & Mod1Mask) mods |= 2;
+    if (mask & ControlMask) mods |= 4;
+    term_hover(win_x, win_y, mods);
+}
+
 static int x11_poll_events(void) {
     while (XPending(g_dpy) > 0) {
         XEvent ev;
@@ -263,6 +292,30 @@ static int x11_poll_events(void) {
             if (ev.xkey.state & ControlMask) mods |= 4;
             int shift = mods & 1;
             int ctrl = mods & 4;
+
+            // Scrollback keys work even while a full-screen program owns the
+            // keyboard.
+            if (shift && !ctrl && (keysym == XK_Page_Up || keysym == XK_Page_Down)) {
+                term_scroll_page(keysym == XK_Page_Up ? +1 : -1);
+                continue;
+            }
+            if (ctrl && shift && keysym == XK_Home) { term_scroll_top(); continue; }
+            if (ctrl && shift && keysym == XK_End) { term_scroll_bottom(); continue; }
+            if (ctrl && shift && (keysym == XK_Up || keysym == XK_Down)) {
+                term_prompt_jump(keysym == XK_Up ? -1 : 1);
+                continue;
+            }
+
+            // Extended keyboard protocol: ambiguous keys become CSI u sequences
+            // when the application enabled it.
+            {
+                int klen = term_encode_key((uint32_t)keysym, mods, 1, chars);
+                if (klen > 0) {
+                    term_clear_selection();
+                    term_send_input(chars, klen);
+                    continue;
+                }
+            }
 
             if (ctrl && shift) {
                 if (keysym == XK_C || keysym == XK_c) {
@@ -312,6 +365,9 @@ static int x11_poll_events(void) {
                 term_clear_selection();
                 term_send_input(chars, len);
             }
+            // Ctrl pressed/released: refresh the URL underline under the
+            // pointer, which does not move in the process.
+            x11_update_hover();
         } else if (ev.type == FocusIn) {
             term_focus(1);
         } else if (ev.type == FocusOut) {
@@ -349,24 +405,51 @@ static int x11_poll_events(void) {
             } else if (ev.xbutton.button == 1) { // Left click
                 if (ctrl_held) term_open_link(ev.xbutton.x, ev.xbutton.y);
                 else term_mouse_down(ev.xbutton.x, ev.xbutton.y);
-            } else if (ev.xbutton.button == 2) { // Middle click
-                term_mouse_other(ev.xbutton.x, ev.xbutton.y, 1, 1);
+            } else if (ev.xbutton.button == 2) { // Middle click: paste PRIMARY
+                if (!term_mouse_tracked()) x11_get_primary();
+                else term_mouse_other(ev.xbutton.x, ev.xbutton.y, 1, 1);
             } else if (ev.xbutton.button == 3) { // Right click
                 term_mouse_other(ev.xbutton.x, ev.xbutton.y, 2, 1);
             }
         } else if (ev.type == ButtonRelease) {
             if (ev.xbutton.button == 1) {
                 term_mouse_up(ev.xbutton.x, ev.xbutton.y);
-                term_copy();
+                if (g_config.copy_on_select) term_copy();
             } else if (ev.xbutton.button == 2) {
                 term_mouse_other(ev.xbutton.x, ev.xbutton.y, 1, 0);
             } else if (ev.xbutton.button == 3) {
                 term_mouse_other(ev.xbutton.x, ev.xbutton.y, 2, 0);
             }
         } else if (ev.type == MotionNotify) {
+            // Hover tracking (URL underline) needs every motion event, even
+            // without a button held; selection dragging still needs the mask.
+            int mmods = 0;
+            if (ev.xmotion.state & ShiftMask) mmods |= 1;
+            if (ev.xmotion.state & Mod1Mask) mmods |= 2;
+            if (ev.xmotion.state & ControlMask) mmods |= 4;
+            term_hover(ev.xmotion.x, ev.xmotion.y, mmods);
             if (ev.xmotion.state & (Button1Mask | Button2Mask | Button3Mask)) {
                 term_mouse_motion(ev.xmotion.x, ev.xmotion.y);
             }
+        } else if (ev.type == LeaveNotify) {
+            term_hover(-1, -1, 0);
+        } else if (ev.type == KeyRelease) {
+            // Extended keyboard protocol: key releases, when event types
+            // (flag 2) are enabled.
+            if (term_keyboard_flags() & 2) {
+                KeySym rel;
+                char relbuf[32];
+                int rlen = XLookupString(&ev.xkey, relbuf, sizeof(relbuf), &rel, NULL);
+                (void)rlen;
+                int rmods = 0;
+                if (ev.xkey.state & ShiftMask) rmods |= 1;
+                if (ev.xkey.state & Mod1Mask) rmods |= 2;
+                if (ev.xkey.state & ControlMask) rmods |= 4;
+                char enc[32];
+                int n = term_encode_key((uint32_t)rel, rmods, 3, enc);
+                if (n > 0) term_send_input(enc, n);
+            }
+            x11_update_hover();
         } else if (ev.type == SelectionRequest) {
             XSelectionRequestEvent *req = &ev.xselectionrequest;
             XSelectionEvent res = {0};
@@ -378,12 +461,13 @@ static int x11_poll_events(void) {
             res.time = req->time;
             res.property = None;
 
-            if (req->target == atom_TARGETS) {
+            int we_own = req->selection == atom_CLIPBOARD || req->selection == atom_PRIMARY;
+            if (req->target == atom_TARGETS && we_own) {
                 Atom targets[] = { atom_TARGETS, atom_UTF8_STRING, XA_STRING };
                 XChangeProperty(g_dpy, req->requestor, req->property, XA_ATOM, 32,
                                 PropModeReplace, (unsigned char *)&targets, 3);
                 res.property = req->property;
-            } else if ((req->target == atom_UTF8_STRING || req->target == XA_STRING) && x11_clipboard_text) {
+            } else if (we_own && (req->target == atom_UTF8_STRING || req->target == XA_STRING) && x11_clipboard_text) {
                 XChangeProperty(g_dpy, req->requestor, req->property, req->target, 8,
                                 PropModeReplace, (unsigned char *)x11_clipboard_text, strlen(x11_clipboard_text));
                 res.property = req->property;
@@ -394,7 +478,7 @@ static int x11_poll_events(void) {
             if (res->property == None && res->target == atom_UTF8_STRING) {
                 // Owner doesn't support UTF8_STRING — retry with plain STRING
                 x11_paste_target = XA_STRING;
-                XConvertSelection(g_dpy, atom_CLIPBOARD, XA_STRING, atom_CLIPBOARD, g_win, CurrentTime);
+                XConvertSelection(g_dpy, res->selection, XA_STRING, atom_CLIPBOARD, g_win, CurrentTime);
             } else if (res->property != None) {
                 Atom actual_type;
                 int actual_format;

@@ -56,6 +56,8 @@ color2=#00AA00
 
 ### Layout and Font
 - `font_name` (string): The font family to use. Defaults to `monospace`. Family names are matched by TermmiK's built-in font finder against the fonts installed in the standard directories (`~/.local/share/fonts`, `~/.fonts`, `/usr/share/fonts`, ...); an absolute path to a `.ttf`/`.otf` file also works. Style hints like `JetBrains Mono:style=Bold` are honored; other fontconfig-style keys are ignored.
+- `bold_font` (string): Font pattern used for bold cells. Empty (default) resolves the **bold face of the `font_name` family** automatically (`Bold`/`SemiBold`/`Black` styles are matched); a face from a different family is only accepted when you name it here explicitly. Without a real bold face, bold falls back to the classic double-struck rendering.
+- `italic_font` (string): Same for italic cells; empty resolves the family's `Italic`/`Oblique` face (a `Bold Italic` face is picked up automatically for bold+italic text). Without one, italic stays a synthesized shear.
 - `font_size` (int): The point size of the font. Defaults to `14`. The configured value is what `Ctrl+Shift+0` resets to after runtime zooming (`Ctrl+Shift+=`/`-`, or Ctrl+mouse-wheel).
 - `padding_x` (int): Shorthand that sets **both** `padding_left` and `padding_right`. Defaults to `0`.
 - `padding_y` (int): Shorthand that sets **both** `padding_top` and `padding_bottom`. Defaults to `0`.
@@ -83,10 +85,31 @@ The image is composited into the background, so **window transparency keeps work
 - `gpu` (int/string): Rendering backend. `0`/`off` (default) uses the built-in CPU renderer; `1`/`auto` enables the experimental EGL/GLES2 GPU renderer when the driver provides a context (silently falls back to CPU otherwise). GPU mode keeps text and images on the GPU — uploaded images release their CPU copy — but is still being hardened against compositor interactions, so it is opt-in for now.
 - `frame_rate` (int/string): Maximum frames the terminal presents per second. Defaults to `0` — as fast as output and the compositor allow (on Wayland the compositor already paces to the display refresh). Set e.g. `30`/`60`/`144` to coalesce fast-writing animations: output is still parsed at full speed, but the screen updates at most that often, which saves CPU and battery on low-end machines or on X11 (which has no vsync) when apps like `cava` or `cmatrix` animate faster than you need. Lower values add up to `1000/frame_rate` ms of presentation delay to typing echo and selection dragging, so values below ~24 are not recommended for interactive work; `off`/`unlimited`/`max` are accepted as aliases for `0`.
 - `opacity` (float): The transparency of the terminal background, from `0.0` (fully transparent) to `1.0` (fully opaque). Defaults to `1.0`. Native hardware-accelerated transparency is applied only to the background, keeping text fully opaque.
+- `line_art` (string): Where the 128 Box Drawing characters come from. `auto` (default) uses the font's own glyphs when the primary face covers the whole block (antialiased, matching the text weight), and falls back to the built-in synthesizer for fonts that are missing parts of it. `procedural` always synthesizes (pixel-exact cell edges), `font` always prefers the font. Block Elements are always synthesized either way.
 - `cursor_shape` (int): The shape of the cursor. `0` block (`█`), `1` underline (`▁`), `2` bar (`|`). Defaults to `0`. (Applications can also change it at runtime via `DECSCUSR`.)
 - `cursor_blink` (int): `0` — no cursor at all (overrides every application). `1` — the cursor blinks while the terminal is idle (fixed 300ms cadence); any input makes it solid. `2` — a steady, non-blinking cursor. Modes `1` and `2` both honor the running application's cursor hide request (`?25l`), so full-screen programs like cava, vim or less never get a stray block cursor drawn over their output. Defaults to `2`.
 
-### Colors
+### Font Features
+
+TermmiK applies the font's own OpenType substitutions to the grid, in pure C —
+no HarfBuzz. That is what makes `->` an arrow in JetBrains Mono, Fira Code or
+Cascadia, and what makes stylistic sets and slashed zeros available.
+
+- `ligatures` (int): `1` (default) shapes each row with the font's `liga`,
+  `clig` and `calt` features; `0` turns substitution off and renders one glyph
+  per cell.
+- `font_features` (string): extra OpenType tags, space separated, in the
+  `+tag` / `-tag` / `tag=0|1` form — e.g. `font_features=+zero +ss01 -dlig`.
+  Empty (default) keeps the built-in set. `+ss01`…`+ss20`, `zero`, `case`,
+  `frac`, `subs`, `sups` work when the face defines them as single
+  substitutions or ligatures; contextual features other than `calt` are not
+  implemented.
+
+Bold and italic text is **not** shaped: those cells use their own faces and one
+glyph per cell. Substitution also stops at wide (CJK) cells and at box-drawing /
+block characters, which the renderer draws itself.
+
+### Visuals
 Colors are defined using standard 6-digit hex codes. The `#` prefix is optional.
 - `foreground`: Default text color. Defaults to `#AAAAAA`.
 - `background`: Default terminal background color. Defaults to `#000000`.
@@ -96,6 +119,8 @@ Colors are defined using standard 6-digit hex codes. The `#` prefix is optional.
 
 ### Behavior
 - `mouse_scroll_step` (int): Lines scrolled per wheel tick. Defaults to `3`.
+- `copy_on_select` (int): `1` (default) — finishing a selection fills both the **clipboard** and the **PRIMARY selection**, so Ctrl+Shift+V and middle-click paste both work. Set to `0` if you only want the explicit `Ctrl+Shift+C` copy.
+- `keyboard_protocol` (int): `1` (default) lets applications use the extended (`CSI u`) keyboard encoding, which removes the `Ctrl+I`/`Tab` ambiguity and reports key releases when asked. `0` ignores the protocol entirely, so programs get classic xterm encoding.
 - `bold_brightens_text` (int): `1` (default) maps bold ANSI colors 0-7 to their bright variants 8-15. Set to `0` for themes that encode emphasis purely in the color values.
 - `term_name` (string): The value exported as `TERM` to spawned programs. Defaults to `xterm-256color`. Change it only if you know the matching terminfo entry is installed.
 - `shell` (string): Command to spawn instead of `$SHELL`, with arguments — e.g. `shell=zsh -l`. Empty by default.

@@ -22,19 +22,22 @@
 #include <stddef.h>
 #include <unistd.h>
 
-// TermmiK's mmap-backed allocator. Payloads are 16-byte aligned and every
-// entry point is thread-safe (a single lock guards the shared free list), so
-// it can serve future parser/renderer worker threads as-is.
+// TermmiK's mmap-backed allocator: 16-byte aligned payloads, empty chunks
+// returned to the OS, thread-safe. A pointer that is not from this heap (or a
+// double free) is rejected with a diagnostic instead of corrupting the heap.
+// Build with -DTERMMIK_LIBC_MALLOC to use libc instead (ASan/valgrind).
 void *my_malloc(size_t size);
 void *my_calloc(size_t nmemb, size_t size);
 void *my_realloc(void *ptr, size_t size);
 void my_free(void *ptr);
 void my_print(const char *str);
 
+#ifndef TERMMIK_LIBC_MALLOC
 // Override standard libc calls
 #define malloc my_malloc
 #define calloc my_calloc
 #define realloc my_realloc
 #define free my_free
+#endif
 
 #endif

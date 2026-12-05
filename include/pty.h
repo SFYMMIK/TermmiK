@@ -21,7 +21,7 @@
 
 #include <sys/types.h>
 
-int pty_spawn(int *master_fd, pid_t *pid, int rows, int cols);
+int pty_spawn(int *master_fd, pid_t *pid, int rows, int cols, char *const *exec_argv);
 ssize_t pty_read(int fd, char *buf, size_t count);
 ssize_t pty_write(int fd, const char *buf, size_t count);
 void pty_resize(int fd, int rows, int cols);

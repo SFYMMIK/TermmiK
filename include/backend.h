@@ -25,6 +25,16 @@
 extern int g_width;
 extern int g_height;
 
+// Window focus, maintained by term_focus(). The renderers draw the block
+// cursor as a hollow outline while the window is unfocused.
+extern int g_window_focused;
+
+// Plain-text URL under the pointer while Ctrl is held (logical row, negative in
+// scrollback) and the column span to underline; row -1 = none.
+extern int g_hover_link_row;
+extern int g_hover_link_c1;
+extern int g_hover_link_c2;
+
 // Global pointer to the pixel buffer
 extern uint32_t *g_framebuffer;
 
@@ -78,11 +88,20 @@ void term_request_render(void); // ask main to draw when a buffer becomes free
 void term_send_input(const char *buf, int len);
 void term_clear_selection(void); // dismiss the current text selection
 void term_scroll(int offset);
+void term_scroll_forced(int offset); // Shift+wheel: history even for mouse-tracking apps
+void term_scroll_page(int pages);    // Shift+PageUp/PageDown
+void term_scroll_top(void);          // Ctrl+Shift+Home
+void term_scroll_bottom(void);       // Ctrl+Shift+End
+void term_prompt_jump(int dir);      // Ctrl+Shift+Up/Down between OSC 133 marks
+int term_mouse_tracked(void);        // application asked for mouse events
+void term_cursor_pixel(int *x, int *y, int *w, int *h); // caret rect, for IMEs
 
 // Shared input helpers implemented in main.c
 void term_paste(const char *text, int len);          // paste with bracketed-paste support
 void term_focus(int focused);                        // focus in/out events (?1004)
 int term_send_special(int key, int mods, char *out); // escape sequences for nav/F-keys
+int term_encode_key(uint32_t keysym, int mods, int event, char *out); // CSI u keyboard encoding
+int term_keyboard_flags(void); // active keyboard protocol flags (0 = disabled)
 void term_mouse_other(int x, int y, int button, int pressed); // middle/right mouse buttons
 void term_mouse_down(int x, int y);
 void term_mouse_up(int x, int y);
@@ -90,7 +109,8 @@ void term_mouse_motion(int x, int y);
 void term_copy(void);
 void term_zoom(int delta);                           // runtime font zoom (+in, -out)
 void term_zoom_reset(void);                          // back to the configured font size
-void term_open_link(int x, int y);                   // Ctrl+click on an OSC 8 hyperlink
+void term_open_link(int x, int y);                   // Ctrl+click on a link or URL
+void term_hover(int x, int y, int mods);             // pointer moved, for URL hover
 void term_set_scale(float scale);                    // display scale (Wayland/Xft.dpi)
 
 // Special key codes (used with term_send_special)

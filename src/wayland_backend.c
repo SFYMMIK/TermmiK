@@ -23,6 +23,8 @@
 #include "xcursor.h"
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
+#include "primary-selection-client-protocol.h"
+#include "text-input-client-protocol.h"
 #include "render.h"
 
 #include <sys/mman.h>
@@ -255,10 +257,25 @@ static struct wl_data_offer *current_data_offer = NULL;
 static char *clipboard_text = NULL;
 static uint32_t current_serial = 0;
 
+// Primary selection (middle-click paste / select-to-own). wlroots compositors
+// expose this as an unstable protocol; without it the terminal keeps
+// clipboard-only behaviour.
+static struct zwp_primary_selection_device_manager_v1 *primary_manager = NULL;
+static struct zwp_primary_selection_device_v1 *primary_device = NULL;
+static struct zwp_primary_selection_offer_v1 *primary_offer = NULL;
+
+static struct zwp_text_input_manager_v3 *text_input_manager = NULL;
+static struct zwp_text_input_v3 *text_input = NULL;
+static uint32_t text_input_serial = 0;
+static char ime_preedit[256];
+
 // Mime types offered by the current selection source
 #define MAX_OFFERED_MIMES 16
 static char offered_mimes[MAX_OFFERED_MIMES][64];
 static int num_offered_mimes = 0;
+
+static char primary_mimes[MAX_OFFERED_MIMES][64];
+static int num_primary_mimes = 0;
 
 static const char *clipboard_mime_candidates[] = {
     "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING", "COMPOUND_TEXT",
@@ -316,6 +333,100 @@ static const struct wl_data_source_listener data_source_listener = {
     .dnd_drop_performed = data_source_dnd_drop_performed, .dnd_finished = data_source_dnd_finished, .action = data_source_action
 };
 
+// ---- primary selection -------------------------------------------------
+static void primary_offer_offer(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime_type) {
+    (void)data; (void)offer;
+    if (num_primary_mimes < MAX_OFFERED_MIMES && strlen(mime_type) < sizeof(*primary_mimes)) {
+        strcpy(primary_mimes[num_primary_mimes++], mime_type);
+    }
+}
+static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {
+    .offer = primary_offer_offer,
+};
+
+static void primary_device_data_offer(void *data, struct zwp_primary_selection_device_v1 *dev,
+                                      struct zwp_primary_selection_offer_v1 *offer) {
+    (void)data; (void)dev;
+    num_primary_mimes = 0;
+    zwp_primary_selection_offer_v1_add_listener(offer, &primary_offer_listener, NULL);
+}
+static void primary_device_selection(void *data, struct zwp_primary_selection_device_v1 *dev,
+                                     struct zwp_primary_selection_offer_v1 *offer) {
+    (void)data; (void)dev;
+    if (primary_offer && primary_offer != offer) zwp_primary_selection_offer_v1_destroy(primary_offer);
+    primary_offer = offer;
+    if (!offer) num_primary_mimes = 0;
+}
+static const struct zwp_primary_selection_device_v1_listener primary_device_listener = {
+    .data_offer = primary_device_data_offer,
+    .selection = primary_device_selection,
+};
+
+static void primary_source_send(void *data, struct zwp_primary_selection_source_v1 *source,
+                                const char *mime_type, int32_t fd) {
+    (void)data; (void)source; (void)mime_type;
+    if (clipboard_text) (void)!write(fd, clipboard_text, strlen(clipboard_text));
+    close(fd);
+}
+static void primary_source_cancelled(void *data, struct zwp_primary_selection_source_v1 *source) {
+    (void)data;
+    zwp_primary_selection_source_v1_destroy(source);
+}
+static const struct zwp_primary_selection_source_v1_listener primary_source_listener = {
+    .send = primary_source_send,
+    .cancelled = primary_source_cancelled,
+};
+
+// Hand the current selection to other clients as PRIMARY.
+static void wayland_set_primary(void) {
+    if (!primary_manager || !primary_device) return;
+    struct zwp_primary_selection_source_v1 *source =
+        zwp_primary_selection_device_manager_v1_create_source(primary_manager);
+    if (!source) return;
+    zwp_primary_selection_source_v1_add_listener(source, &primary_source_listener, NULL);
+    zwp_primary_selection_source_v1_offer(source, "text/plain;charset=utf-8");
+    zwp_primary_selection_source_v1_offer(source, "text/plain");
+    zwp_primary_selection_source_v1_offer(source, "UTF8_STRING");
+    zwp_primary_selection_device_v1_set_selection(primary_device, source, current_serial);
+}
+
+// Middle-click paste: read whatever the PRIMARY selection currently holds.
+static void wayland_get_primary(void) {
+    if (!primary_offer) return;
+
+    const char *mime = NULL;
+    for (size_t i = 0; i < sizeof(clipboard_mime_candidates) / sizeof(*clipboard_mime_candidates) && !mime; i++) {
+        for (int j = 0; j < num_primary_mimes; j++) {
+            if (strcmp(primary_mimes[j], clipboard_mime_candidates[i]) == 0) {
+                mime = primary_mimes[j];
+                break;
+            }
+        }
+    }
+    if (!mime) mime = clipboard_mime_candidates[0];
+
+    int fds[2];
+    if (pipe(fds) < 0) return;
+    zwp_primary_selection_offer_v1_receive(primary_offer, mime, fds[1]);
+    close(fds[1]);
+    wl_display_flush(wl_display);
+
+    char *buf = malloc(1024 * 1024);
+    if (!buf) { close(fds[0]); return; }
+    int total = 0;
+    while (total < 1024 * 1024 - 1) {
+        int n = read(fds[0], buf + total, 1024 * 1024 - 1 - total);
+        if (n <= 0) break;
+        total += n;
+    }
+    close(fds[0]);
+    if (total > 0) {
+        buf[total] = 0;
+        term_paste(buf, total);
+    }
+    free(buf);
+}
+
 static void wayland_set_clipboard(const char *text) {
     if (clipboard_text) free(clipboard_text);
     clipboard_text = strdup(text);
@@ -326,6 +437,9 @@ static void wayland_set_clipboard(const char *text) {
     wl_data_source_offer(source, "text/plain");
     wl_data_source_offer(source, "UTF8_STRING");
     wl_data_device_set_selection(wl_data_device, source, current_serial);
+    // Selecting text traditionally also fills PRIMARY, which is what
+    // middle-click pastes elsewhere.
+    wayland_set_primary();
 }
 
 static void wayland_get_clipboard(void) {
@@ -595,12 +709,87 @@ static void key_repeat_stop(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Input method (zwp_text_input_v3): committed text goes to the PTY. The preedit
+// is tracked but not drawn inline yet.
+// ---------------------------------------------------------------------------
+static void ime_update_cursor(void);
+
+static void text_input_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface) {
+    (void)data; (void)ti; (void)surface;
+}
+static void text_input_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface) {
+    (void)data; (void)ti; (void)surface;
+}
+static void text_input_preedit_string(void *data, struct zwp_text_input_v3 *ti,
+                                      const char *text, int32_t begin, int32_t end) {
+    (void)data; (void)ti; (void)begin; (void)end;
+    if (text) snprintf(ime_preedit, sizeof(ime_preedit), "%s", text);
+    else ime_preedit[0] = '\0';
+}
+static void text_input_commit_string(void *data, struct zwp_text_input_v3 *ti, const char *text) {
+    (void)data; (void)ti;
+    if (!text || !*text) return;
+    ime_preedit[0] = '\0';
+    term_clear_selection();
+    term_send_input(text, (int)strlen(text));
+}
+static void text_input_delete_surrounding_text(void *data, struct zwp_text_input_v3 *ti,
+                                               uint32_t before, uint32_t after) {
+    (void)data; (void)ti; (void)before; (void)after;
+}
+static void text_input_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial) {
+    (void)data; (void)ti; (void)serial;
+}
+static const struct zwp_text_input_v3_listener text_input_listener = {
+    .enter = text_input_enter,
+    .leave = text_input_leave,
+    .preedit_string = text_input_preedit_string,
+    .commit_string = text_input_commit_string,
+    .delete_surrounding_text = text_input_delete_surrounding_text,
+    .done = text_input_done,
+};
+
+static void ime_enable(void) {
+    if (!text_input) return;
+    zwp_text_input_v3_enable(text_input);
+    zwp_text_input_v3_set_content_type(text_input,
+                                       ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+                                       ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
+    ime_update_cursor();
+    zwp_text_input_v3_commit(text_input);
+    text_input_serial++;
+}
+
+static void ime_disable(void) {
+    if (!text_input) return;
+    zwp_text_input_v3_disable(text_input);
+    zwp_text_input_v3_commit(text_input);
+    text_input_serial++;
+    ime_preedit[0] = '\0';
+}
+
+// Keep the candidate window next to the caret (window coordinates).
+static void ime_update_cursor(void) {
+    if (!text_input) return;
+    int x = 0, y = 0, w = 0, h = 0;
+    term_cursor_pixel(&x, &y, &w, &h);
+    zwp_text_input_v3_set_cursor_rectangle(text_input, x / output_scale_factor,
+                                           y / output_scale_factor,
+                                           w / output_scale_factor,
+                                           h / output_scale_factor);
+}
+
 static void keyboard_enter(void *data, struct wl_keyboard *wl_keyboard, uint32_t serial, struct wl_surface *surface, struct wl_array *keys) {
+    (void)data; (void)wl_keyboard; (void)serial; (void)surface; (void)keys;
     term_focus(1);
+    ime_enable();
 }
 static void keyboard_leave(void *data, struct wl_keyboard *wl_keyboard, uint32_t serial, struct wl_surface *surface) {
+    (void)data; (void)wl_keyboard; (void)serial; (void)surface;
     term_focus(0);
     key_repeat_stop();
+    ime_disable();
 }
 
 // mods bitfield: bit0 = shift, bit1 = alt, bit2 = ctrl
@@ -661,6 +850,14 @@ static void keyboard_key(void *data, struct wl_keyboard *wl_keyboard, uint32_t s
     current_serial = serial;
     if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
         key_repeat_stop();
+        // Extended keyboard protocol: report key releases when the application
+        // asked for event types (flag 2).
+        if (xkb_state && (term_keyboard_flags() & 2)) {
+            xkb_keysym_t rel = xkb_state_key_get_one_sym(xkb_state, key + 8);
+            char relbuf[32];
+            int rlen = term_encode_key((uint32_t)rel, wayland_mods(), 3, relbuf);
+            if (rlen > 0) term_send_input(relbuf, rlen);
+        }
         return;
     }
     if (!xkb_state) return;
@@ -671,6 +868,32 @@ static void keyboard_key(void *data, struct wl_keyboard *wl_keyboard, uint32_t s
     int ctrl = mods & 4;
     char buf[64];
     int len = 0;
+
+    // Scrollback navigation: Shift+PageUp/PageDown page through history,
+    // Ctrl+Shift+Home/End jump to the oldest/newest line, Ctrl+Shift+Up/Down
+    // jump between prompts. These work even in a full-screen application.
+    if (shift && !ctrl && (sym == XKB_KEY_Page_Up || sym == XKB_KEY_Page_Down)) {
+        term_scroll_page(sym == XKB_KEY_Page_Up ? +1 : -1);
+        return;
+    }
+    if (ctrl && shift && sym == XKB_KEY_Home) { term_scroll_top(); return; }
+    if (ctrl && shift && sym == XKB_KEY_End) { term_scroll_bottom(); return; }
+    if (ctrl && shift && (sym == XKB_KEY_Up || sym == XKB_KEY_Down)) {
+        term_prompt_jump(sym == XKB_KEY_Up ? -1 : +1);
+        return;
+    }
+
+    // Applications using the extended keyboard protocol get CSI u encoding for
+    // the keys that are ambiguous in the xterm scheme.
+    {
+        int klen = term_encode_key((uint32_t)sym, mods, 1, buf);
+        if (klen > 0) {
+            term_clear_selection();
+            term_send_input(buf, klen);
+            key_repeat_start(buf, klen);
+            return;
+        }
+    }
 
     // Clipboard shortcuts
     if (ctrl && shift && (sym == XKB_KEY_C || sym == XKB_KEY_c)) {
@@ -732,8 +955,19 @@ static void keyboard_key(void *data, struct wl_keyboard *wl_keyboard, uint32_t s
         key_repeat_start(buf, len);
     }
 }
+// Last pointer position, in surface coordinates; also used to re-evaluate the
+// URL hover when a modifier changes without pointer motion.
+static wl_fixed_t last_ptr_x = 0;
+static wl_fixed_t last_ptr_y = 0;
+
 static void keyboard_modifiers(void *data, struct wl_keyboard *wl_keyboard, uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group) {
+    (void)data; (void)wl_keyboard; (void)serial;
     if (xkb_state) xkb_state_update_mask(xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+    // Pressing or releasing Ctrl changes whether the URL under the pointer is
+    // underlined, without any pointer movement in between.
+    term_hover(wl_fixed_to_int(last_ptr_x) * output_scale_factor,
+               wl_fixed_to_int(last_ptr_y) * output_scale_factor,
+               xkb_state ? wayland_mods() : 0);
 }
 static void keyboard_repeat_info(void *data, struct wl_keyboard *wl_keyboard, int32_t rate, int32_t delay) {
     key_repeat_rate = rate;
@@ -749,8 +983,6 @@ static const struct wl_keyboard_listener keyboard_listener = {
     .repeat_info = keyboard_repeat_info,
 };
 
-static wl_fixed_t last_ptr_x = 0;
-static wl_fixed_t last_ptr_y = 0;
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface, wl_fixed_t surface_x, wl_fixed_t surface_y) {
     last_ptr_x = surface_x;
     last_ptr_y = surface_y;
@@ -768,7 +1000,10 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
     }
     wl_pointer_set_cursor(pointer, serial, NULL, 0, 0);
 }
-static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface) {}
+static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface) {
+    (void)data; (void)pointer; (void)serial; (void)surface;
+    term_hover(-1, -1, 0); // drop the URL underline
+}
 
 
 static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
@@ -783,12 +1018,13 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
             else term_mouse_down(x, y);
         } else {
             term_mouse_up(x, y);
-            term_copy();
+            if (g_config.copy_on_select) term_copy();
         }
     } else if (button == 273) { // Right click
         term_mouse_other(x, y, 2, pressed);
-    } else if (button == 274) { // Middle click
-        term_mouse_other(x, y, 1, pressed);
+    } else if (button == 274) { // Middle click: paste the primary selection
+        if (pressed && !term_mouse_tracked()) wayland_get_primary();
+        else term_mouse_other(x, y, 1, pressed);
     }
 }
 static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t surface_x, wl_fixed_t surface_y) {
@@ -796,18 +1032,29 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
     last_ptr_y = surface_y;
     term_mouse_motion(wl_fixed_to_int(last_ptr_x) * output_scale_factor,
                       wl_fixed_to_int(last_ptr_y) * output_scale_factor);
+    // Keeps the "Ctrl is held" URL underline in sync with the pointer.
+    term_hover(wl_fixed_to_int(last_ptr_x) * output_scale_factor,
+               wl_fixed_to_int(last_ptr_y) * output_scale_factor,
+               xkb_state ? wayland_mods() : 0);
 }
 
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value) {
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
     int v = wl_fixed_to_int(value);
     if (v == 0) return;
-    if (xkb_state && (wayland_mods() & 4)) {
+    int mods = xkb_state ? wayland_mods() : 0;
+    if (mods & 4) {
         // Ctrl+wheel zooms the font, like the key bindings.
         term_zoom(v < 0 ? +1 : -1);
         return;
     }
     int step = (g_config.mouse_scroll_step > 0) ? g_config.mouse_scroll_step : 3;
+    // Shift+wheel is the escape hatch to the scrollback while a full-screen
+    // program owns the wheel, like other terminals do.
+    if (mods & 1) {
+        term_scroll_forced(v < 0 ? step : -step);
+        return;
+    }
     if (v < 0) term_scroll(step); // scroll up
     else term_scroll(-step); // scroll down
 }
@@ -823,6 +1070,14 @@ static const struct wl_pointer_listener pointer_listener = {
 static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabilities) {
     // The compositor can add/remove devices at runtime; recreate only what
     // actually changed instead of leaking duplicate proxies
+    if (text_input_manager && !text_input) {
+        text_input = zwp_text_input_manager_v3_get_text_input(text_input_manager, wl_seat);
+        if (text_input) zwp_text_input_v3_add_listener(text_input, &text_input_listener, NULL);
+    }
+    if (primary_manager && !primary_device) {
+        primary_device = zwp_primary_selection_device_manager_v1_get_device(primary_manager, wl_seat);
+        if (primary_device) zwp_primary_selection_device_v1_add_listener(primary_device, &primary_device_listener, NULL);
+    }
     if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !wl_keyboard) {
         wl_keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(wl_keyboard, &keyboard_listener, NULL);
@@ -912,6 +1167,11 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     } else if (strcmp(interface, wl_data_device_manager_interface.name) == 0) {
         uint32_t v = version < 3 ? version : 3;
         wl_data_device_manager = wl_registry_bind(registry, name, &wl_data_device_manager_interface, v < 1 ? 1 : v);
+    } else if (strcmp(interface, zwp_text_input_manager_v3_interface.name) == 0) {
+        text_input_manager = wl_registry_bind(registry, name, &zwp_text_input_manager_v3_interface, 1);
+    } else if (strcmp(interface, zwp_primary_selection_device_manager_v1_interface.name) == 0) {
+        primary_manager = wl_registry_bind(registry, name,
+                                           &zwp_primary_selection_device_manager_v1_interface, 1);
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
         wl_seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
         wl_seat_add_listener(wl_seat, &seat_listener, NULL);
