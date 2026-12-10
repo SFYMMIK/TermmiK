@@ -255,6 +255,10 @@ static struct wl_data_device_manager *wl_data_device_manager = NULL;
 static struct wl_data_device *wl_data_device = NULL;
 static struct wl_data_offer *current_data_offer = NULL;
 static char *clipboard_text = NULL;
+// Set while one of our own data sources serves the selection: pasting then
+// must not round-trip through the compositor (see wayland_get_clipboard).
+static int clipboard_owned = 0;
+static int primary_owned = 0;
 static uint32_t current_serial = 0;
 
 // Primary selection (middle-click paste / select-to-own). wlroots compositors
@@ -324,7 +328,10 @@ static void data_source_send(void *data, struct wl_data_source *source, const ch
     }
     close(fd);
 }
-static void data_source_cancelled(void *data, struct wl_data_source *source) { wl_data_source_destroy(source); }
+static void data_source_cancelled(void *data, struct wl_data_source *source) {
+    clipboard_owned = 0;
+    wl_data_source_destroy(source);
+}
 static void data_source_dnd_drop_performed(void *data, struct wl_data_source *source) {}
 static void data_source_dnd_finished(void *data, struct wl_data_source *source) {}
 static void data_source_action(void *data, struct wl_data_source *source, uint32_t dnd_action) {}
@@ -370,6 +377,7 @@ static void primary_source_send(void *data, struct zwp_primary_selection_source_
 }
 static void primary_source_cancelled(void *data, struct zwp_primary_selection_source_v1 *source) {
     (void)data;
+    primary_owned = 0;
     zwp_primary_selection_source_v1_destroy(source);
 }
 static const struct zwp_primary_selection_source_v1_listener primary_source_listener = {
@@ -388,10 +396,15 @@ static void wayland_set_primary(void) {
     zwp_primary_selection_source_v1_offer(source, "text/plain");
     zwp_primary_selection_source_v1_offer(source, "UTF8_STRING");
     zwp_primary_selection_device_v1_set_selection(primary_device, source, current_serial);
+    primary_owned = 1;
 }
 
 // Middle-click paste: read whatever the PRIMARY selection currently holds.
 static void wayland_get_primary(void) {
+    if (primary_owned && clipboard_text) {
+        term_paste(clipboard_text, (int)strlen(clipboard_text));
+        return;
+    }
     if (!primary_offer) return;
 
     const char *mime = NULL;
@@ -437,12 +450,20 @@ static void wayland_set_clipboard(const char *text) {
     wl_data_source_offer(source, "text/plain");
     wl_data_source_offer(source, "UTF8_STRING");
     wl_data_device_set_selection(wl_data_device, source, current_serial);
+    clipboard_owned = 1;
     // Selecting text traditionally also fills PRIMARY, which is what
     // middle-click pastes elsewhere.
     wayland_set_primary();
 }
 
 static void wayland_get_clipboard(void) {
+    // Our own source serves the selection, so the reply could only arrive on
+    // the event loop that the blocking read below would stall. The text is
+    // already in this process, so paste it without the round trip.
+    if (clipboard_owned && clipboard_text) {
+        term_paste(clipboard_text, (int)strlen(clipboard_text));
+        return;
+    }
     if (!current_data_offer) return;
 
     // Pick the best text mime type the source actually offers. Some apps
@@ -883,6 +904,21 @@ static void keyboard_key(void *data, struct wl_keyboard *wl_keyboard, uint32_t s
         return;
     }
 
+    // Clipboard shortcuts come before the extended keyboard protocol, which
+    // would otherwise encode Ctrl+Shift+C/V as CSI u and hand them to the
+    // application instead of copying or pasting. Plain Ctrl+C/V are never
+    // intercepted: they stay SIGINT and quoted-insert for the shell.
+    if (ctrl && (sym == XKB_KEY_Insert)) { term_copy(); return; }
+    if (shift && !ctrl && sym == XKB_KEY_Insert) { wayland_get_clipboard(); return; }
+    if (ctrl && shift && (sym == XKB_KEY_C || sym == XKB_KEY_c)) {
+        term_copy();
+        return;
+    }
+    if (ctrl && shift && (sym == XKB_KEY_V || sym == XKB_KEY_v)) {
+        wayland_get_clipboard();
+        return;
+    }
+
     // Applications using the extended keyboard protocol get CSI u encoding for
     // the keys that are ambiguous in the xterm scheme.
     {
@@ -895,15 +931,6 @@ static void keyboard_key(void *data, struct wl_keyboard *wl_keyboard, uint32_t s
         }
     }
 
-    // Clipboard shortcuts
-    if (ctrl && shift && (sym == XKB_KEY_C || sym == XKB_KEY_c)) {
-        term_copy();
-        return;
-    }
-    if (ctrl && shift && (sym == XKB_KEY_V || sym == XKB_KEY_v)) {
-        wayland_get_clipboard();
-        return;
-    }
     // Font zoom (Ctrl+Shift+=/-/0 and Ctrl+KP_Add/KP_Subtract)
     if (ctrl && (shift || sym == XKB_KEY_KP_Add || sym == XKB_KEY_KP_Subtract)) {
         if (sym == XKB_KEY_plus || sym == XKB_KEY_equal || sym == XKB_KEY_KP_Add) {

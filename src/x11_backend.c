@@ -306,6 +306,25 @@ static int x11_poll_events(void) {
                 continue;
             }
 
+            // Clipboard shortcuts come before the extended keyboard protocol,
+            // which would otherwise encode Ctrl+Shift+C/V as CSI u and hand
+            // them to the application instead of copying or pasting. Plain
+            // Ctrl+C/V are never intercepted: they stay SIGINT and
+            // quoted-insert for the shell.
+            if (ctrl && keysym == XK_Insert) { term_copy(); continue; }
+            if (shift && !ctrl && keysym == XK_Insert) {
+                x11_get_clipboard();
+                continue;
+            }
+            if (ctrl && shift && (keysym == XK_C || keysym == XK_c)) {
+                term_copy();
+                continue;
+            }
+            if (ctrl && shift && (keysym == XK_V || keysym == XK_v)) {
+                x11_get_clipboard();
+                continue;
+            }
+
             // Extended keyboard protocol: ambiguous keys become CSI u sequences
             // when the application enabled it.
             {
@@ -318,14 +337,7 @@ static int x11_poll_events(void) {
             }
 
             if (ctrl && shift) {
-                if (keysym == XK_C || keysym == XK_c) {
-                    term_copy();
-                    continue;
-                } else if (keysym == XK_V || keysym == XK_v) {
-                    x11_get_clipboard();
-                    continue;
-                } else if (keysym == XK_plus || keysym == XK_equal ||
-                           keysym == XK_KP_Add) {
+                if (keysym == XK_plus || keysym == XK_equal || keysym == XK_KP_Add) {
                     term_zoom(+1);
                     continue;
                 } else if (keysym == XK_minus || keysym == XK_underscore ||

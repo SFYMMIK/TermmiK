@@ -76,7 +76,8 @@ Apps can restyle the cursor at runtime too — vim's insert-mode bar, tmux shape
 Nothing to configure, but these are the built-in bindings:
 
 ```text
-Ctrl+Shift+C / V        copy / paste (clipboard)
+Ctrl+Shift+C / V        copy / paste (clipboard); Ctrl+C / V stay for the shell
+Ctrl+Insert / Shift+Insert  copy / paste, the xterm-style aliases
 Middle click            paste the PRIMARY selection (what you last selected)
 Ctrl+click              open a link (OSC 8 or a URL in the text)
 Ctrl+Shift+= / - / 0    font size up / down / reset   (Ctrl+wheel works too)
